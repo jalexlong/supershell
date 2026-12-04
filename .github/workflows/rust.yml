@@ -11,7 +11,12 @@ env:
 
 jobs:
   quality-gate:
-    runs-on: ubuntu-latest
+    # arm64 too: the lab's Raspberry Pis are arm64 Linux.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
@@ -27,3 +32,34 @@ jobs:
 
       - name: Validate bundled intro module
         run: cargo run -- --validate library/intro.yaml
+
+  # The binary for the lab's Pis (design/guide-mode.md, section 8.1): static
+  # (musl), so it runs on any arm64 Linux without matching its C library.
+  pi-binary:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the musl target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Build
+        run: cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Check it is static and runs
+        run: |
+          bin=target/aarch64-unknown-linux-musl/release/supershell
+          file "$bin"
+          file "$bin" | grep -q 'statically linked'
+          "$bin" --help > /dev/null
+          "$bin" --validate tests/fixtures/mock_guide.yaml
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: supershell-linux-arm64
+          path: target/aarch64-unknown-linux-musl/release/supershell

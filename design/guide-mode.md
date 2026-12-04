@@ -2,7 +2,9 @@
 
 Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log); G2
 built 2026-12-04 (guide courses, step card, save, validation; see 6.1); G3 built
-2026-12-04 (system checks, polling, `Confirm`; see 6.2); G4 onward not started.
+2026-12-04 (system checks, polling, `Confirm`; see 6.2); G4 built 2026-12-04
+(URL loading, arm64 binary from CI; see 6.3), still to run on a Pi; G5 onward not
+started.
 
 Guide mode turns Supershell into a step-by-step lab guide. A student keeps one
 terminal open for the guide; it shows the current step, the command to try, and a
@@ -152,7 +154,7 @@ Guide mode uses subcommands; the game keeps its flags (`--check`, `--status`, �
 | Command | What | Status |
 |---|---|---|
 | `supershell guide` | Reopen the last guide course (G1's bare command list is gone; the card's `last` line replaces it) | Built (G2) |
-| `supershell guide <file.yaml>` | Open the guide for a course file. An `apt.lab` URL (8.2) comes in G4 | Built (G2), URL in G4 |
+| `supershell guide <file.yaml or http:// URL>` | Open the guide for a course file, or fetch one from `apt.lab` (8.2) | Built (G2), URL built (G4) |
 | `supershell attach` | Start a hooked bash in this terminal (reads `/etc/bash.bashrc` or `/etc/bashrc`, then `~/.bashrc`, so it feels normal; prompt starts with `(guide)`) | Built |
 | `supershell hook` | Print `hook.bash`, for `source <(supershell hook)` or the image snippet | Built |
 | `supershell guide <file.yaml> --reset` | Start a guide course over | Built (G2) |
@@ -394,6 +396,23 @@ quests:
 and never over an existing file. `ResetWorld` and `RemovePath` stay refused. Guide
 mode must never delete a student's work.
 
+### 6.3 What G4 settled
+
+- **`supershell guide http://…`** fetches the course with one plain HTTP request (10 s,
+  at most 4 MiB; anything but 200 is an error). `https://` is refused with a message:
+  the lab has no TLS. The URL is remembered for a bare `supershell guide`.
+- **A kept copy:** each fetched course is saved in the data dir
+  (`guide/courses/<host_path>.yaml`). When the server can't be reached, the guide says
+  so and opens that copy; with no copy, it stops with the error. Progress is by
+  course `id` (default: the file name in the URL), the same as for a file.
+- **The Pi binary is built in CI**, not on the Mac: an arm64 runner builds the musl
+  target natively, checks the result is static and runs `--validate` with it. No Zig
+  or cross-linker on the Mac. The test suite also runs on arm64 Linux.
+- **Name lookups use `getent ahosts`** where it exists: a static binary can't load the
+  system's resolver plugins (mDNS for `.local` names, for one), and `getent` can, so
+  `HostResolves` sees what `ping` sees. Without `getent` (a Mac) it falls back to
+  Rust's own lookup.
+
 ### 6.2 What G3 settled
 
 - **Two speeds of state check.** File and folder conditions (`PathExists`,
@@ -485,14 +504,10 @@ non-zero exit status during the step.
 
 ### 8.1 The binary
 
-The Pis are arm64 with no internet. Build one static binary on the Mac:
-
-```bash
-cargo zigbuild --release --target aarch64-unknown-linux-musl
-```
-
-(`cargo-zigbuild` needs Zig from Homebrew: a download, so it's set up once.)
-Serve it next to the checkers, at `router/files/srv/lab/scripts/supershell` in
+The Pis are arm64 with no internet. GitHub Actions builds one static binary
+(`aarch64-unknown-linux-musl`, natively on an arm64 runner) on every push: the
+`supershell-linux-arm64` artifact of the Rust workflow, and a release asset for
+each `v*` tag. Download it once on a connected machine and serve it next to the checkers, at `router/files/srv/lab/scripts/supershell` in
 offline-lab-infra. A student installs it into `~/.local/bin`, which is already on
 every account's PATH (the golden image's `pipx ensurepath`):
 
@@ -509,7 +524,8 @@ Guide courses are about the lab (zone names, `apt.lab`, `check-unitN`), so they 
 **offline-lab-infra**, beside the teacher notes: `lessons/guide/unit-3.yaml`, served at
 `http://apt.lab/guide/unit3.yaml`. Students fetch them the same way as checkers, or
 `supershell guide http://apt.lab/guide/unit3.yaml` fetches it itself (plain HTTP over
-`TcpStream`; the lab has no HTTPS). Lessons update without reflashing a card.
+`TcpStream`; the lab has no HTTPS). Lessons update without reflashing a card, and a
+copy of each fetched course is kept, so the guide still opens when `apt.lab` is down.
 
 The supershell repo ships the engine, the game library, and one small example guide
 course for tests (`tests/fixtures/mock_guide.yaml`).
@@ -572,7 +588,7 @@ Additive schema and new CLI, so this is a minor bump: **v0.6.0**.
 | G1 ✓ | `hook.bash`, `supershell attach`, event log, a bare guide screen that lists incoming commands | Typing `ls \| grep x`, `sudo true`, `cd /tmp` in an attached terminal shows all three in the guide. **Done 2026-12-04 on macOS bash 3.2**; still to run on a Pi (bash 5.2) |
 | G2 ✓ | Guide engine: `mode`, `roots`, latched `CommandMatches` (+`status`, sudo strip), per-course save, `command`/`reveal`, `coach`, checklist | `mock_guide.yaml` integration tests pass. **Done 2026-12-04** (macOS bash 3.2 and 5.3) |
 | G3 ✓ | State conditions: `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, `Confirm`; polling | Unit tests per condition; a step completes when `python3 -m http.server` starts, while it's still running. **Done 2026-12-04** (macOS; `/proc` paths covered by unit tests, still to run on a Pi) |
-| G4 | Offline distribution: musl arm64 build, served from `apt.lab`, URL loading | `wget` + `supershell guide http://apt.lab/guide/unit3.yaml` works on one Pi |
+| G4 ✓ | Offline distribution: musl arm64 build, served from `apt.lab`, URL loading | `wget` + `supershell guide http://apt.lab/guide/unit3.yaml` works on one Pi. **Built 2026-12-04**; still to run on a Pi (and the binary still to be added to offline-lab-infra) |
 | G5 | **Pilot: Unit 3** guide course in offline-lab-infra, run on one Pi end to end | A pair finishes Unit 3 to ARENA READY using only the guide and the handout's concept pages |
 | G6 | Classroom run; then Units 4–5 (long-running servers, two work terminals) | Notes from a real class |
 

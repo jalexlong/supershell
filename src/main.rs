@@ -57,8 +57,8 @@ struct Cli {
 enum Commands {
     /// Open a guide course (or the last one) and follow attached terminals
     Guide {
-        /// A guide course file (`mode: guide`)
-        file: Option<PathBuf>,
+        /// A guide course (`mode: guide`): a file, or an http:// URL
+        course: Option<String>,
         /// Start the course over
         #[arg(long)]
         reset: bool,
@@ -83,7 +83,7 @@ fn run() -> Result<()> {
 
     // Guide mode needs no course library, save file or Construct.
     match args.command {
-        Some(Commands::Guide { file, reset }) => return guide::run_guide(file, reset),
+        Some(Commands::Guide { course, reset }) => return guide::run_guide(course, reset),
         Some(Commands::Attach) => return guide::attach::attach(),
         Some(Commands::Hook) => {
             print!("{}", guide::HOOK);

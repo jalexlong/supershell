@@ -2,7 +2,11 @@
 
 ## 📜 Release History
 
-## Unreleased — Guide Mode G1, G2 and G3
+## Unreleased — Guide Mode G1 to G4
+
+- **Courses from a URL** (milestone G4): `supershell guide http://apt.lab/guide/unit3.yaml` fetches the course over plain HTTP, remembers the URL, and keeps a copy that opens when the server can't be reached.
+- **A static arm64 Linux binary** for Raspberry Pis, built by CI on every push (`supershell-linux-arm64` artifact) and attached to releases. CI also runs the tests on arm64.
+- `HostResolves` asks `getent` when it exists, so `.local` (mDNS) names resolve as they do for other programs.
 
 - **System checks in guide courses** (milestone G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches` and `Probe` (a shell command with a time limit) watch the running system; `Confirm` waits for Enter in the guide. They run on a background thread every `poll` (default 1 s, settable per task), so slow checks never freeze the guide. `--validate` checks their fields and warns about probes that use `sudo`, `rm` or `>`.
 
