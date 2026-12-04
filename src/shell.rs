@@ -1,5 +1,5 @@
+use crate::construct::default_construct_root;
 use anyhow::Context;
-use directories::UserDirs;
 use std::io::Write;
 use std::process::Command;
 use tempfile::Builder;
@@ -100,8 +100,7 @@ pub fn launch_infected_session() -> anyhow::Result<()> {
         .into_owned();
 
     // 3. Resolve "~/Construct" to an absolute path
-    let user_dirs = UserDirs::new().context("Could not determine home directory")?;
-    let construct_path = user_dirs.home_dir().join("Construct");
+    let construct_path = default_construct_root().context("Could not determine home directory")?;
 
     // Safety check: Ensure the directory exists before dropping the user in.
     if !construct_path.exists() {

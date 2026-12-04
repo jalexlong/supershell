@@ -68,7 +68,7 @@ cargo run → main.rs → shell::launch_infected_session()
 - `2` — task completed; bash should clear and call `--refresh`
 
 ### Test isolation
-Integration tests in `tests/cli_workflow.rs` set `SUPERSHELL_TEST_MODE=1` and `XDG_DATA_HOME=<TempDir>` so they never touch real user save data. Always set both env vars when writing new integration tests.
+Integration tests in `tests/cli_workflow.rs` set `SUPERSHELL_TEST_MODE=1` and `XDG_DATA_HOME=<TempDir>` so they never touch real user save data. Always set both env vars when writing new integration tests. In test mode the Construct also moves to `$XDG_DATA_HOME/Construct` (`paths::test_mode_root`), so tests never write to `~/Construct` and parallel tests never share a world.
 
 ## Quest YAML Schema
 

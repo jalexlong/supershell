@@ -1,7 +1,14 @@
+use crate::paths::test_mode_root;
 use directories::UserDirs;
 use std::path::{Component, Path, PathBuf};
 
+/// `~/Construct`. Under `SUPERSHELL_TEST_MODE` it moves next to the test's save
+/// data (`$XDG_DATA_HOME/Construct`), so tests never write to the real home
+/// folder and tests running in parallel never share a world.
 pub fn default_construct_root() -> Option<PathBuf> {
+    if let Some(root) = test_mode_root() {
+        return Some(root.join("Construct"));
+    }
     UserDirs::new().map(|user_dirs| user_dirs.home_dir().join("Construct"))
 }
 
