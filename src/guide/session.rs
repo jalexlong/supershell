@@ -4,8 +4,14 @@
 //! A step completes when all its conditions hold at once (design/guide-mode.md,
 //! section 5.1):
 //! - event conditions (`CommandMatches`) hold once a matching command ran during
-//!   the step: they "latch";
-//! - every other condition is checked against the system now.
+//!   the step: they "latch", and so does `Confirm`, when the student presses
+//!   Enter;
+//! - file and folder conditions are checked against the system on the spot:
+//!   they are fast, and a command is judged against the step it ran in;
+//! - system conditions (services, ports, web pages, names, probes) can take
+//!   seconds, so they run apart: `check_request` says what to check,
+//!   `run_checks` checks it (on any thread), `apply_checks` takes the
+//!   answers. `check_now` does all three, for tests.
 
 use super::events::CommandEvent;
 use crate::app::normalize_cmd;
@@ -17,10 +23,57 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Failed commands in one step before its hint (and a `hint` command) shows.
 pub const HINT_AFTER_FAILS: usize = 3;
+
+/// How often a step's system checks run when the step sets no `poll`.
+pub const DEFAULT_POLL: Duration = Duration::from_secs(1);
+
+/// The current step's system conditions, to check against the system.
+#[derive(Debug, Clone)]
+pub struct CheckRequest {
+    pub step: usize,
+    /// Commands seen when this was asked: answers older than the latest
+    /// command are shown but don't complete a step.
+    pub generation: u64,
+    /// Condition index in the step, and the condition.
+    pub conditions: Vec<(usize, Condition)>,
+    /// The folder of the last command, for `WorkingDir`.
+    pub cwd: Option<PathBuf>,
+    pub paths: PathPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckResult {
+    pub step: usize,
+    pub generation: u64,
+    pub results: Vec<(usize, bool)>,
+}
+
+/// Checks a request against the system. Blocks for as long as its slowest
+/// condition (each has a time limit).
+pub fn run_checks(req: &CheckRequest) -> CheckResult {
+    let no_game_state = GameState::new();
+    let results = req
+        .conditions
+        .iter()
+        .map(|(i, c)| {
+            let ok = matches!(
+                c.check_in("", &no_game_state, req.cwd.as_deref(), &req.paths),
+                ValidationResult::Valid
+            );
+            (*i, ok)
+        })
+        .collect();
+    CheckResult {
+        step: req.step,
+        generation: req.generation,
+        results,
+    }
+}
 
 /// What a guide saves between runs: `guide/<course id>.json`.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -71,6 +124,10 @@ pub struct GuideSession {
     paths: PathPolicy,
     /// Guides have no flags or variables; conditions that read them see none.
     no_game_state: GameState,
+    /// Commands seen so far (see `CheckRequest::generation`).
+    generation: u64,
+    /// The latest answers for the current step's system conditions.
+    checked: Option<CheckResult>,
     pub progress: GuideProgress,
     /// A reaction to the last command; cleared by the next one.
     pub coach: Option<String>,
@@ -122,6 +179,8 @@ impl GuideSession {
             steps,
             paths,
             no_game_state: GameState::new(),
+            generation: 0,
+            checked: None,
             progress,
             coach: None,
             last_success: None,
@@ -129,7 +188,6 @@ impl GuideSession {
             last_command: None,
             hint_open: false,
         };
-        // A step already true on the system (a folder that exists) is done.
         session.refresh();
         session
     }
@@ -187,6 +245,7 @@ impl GuideSession {
             .map(|(i, _)| i)
             .collect();
         self.progress.latched.extend(matched);
+        self.generation += 1;
         if ev.status != 0 {
             self.progress.failed_tries += 1;
         }
@@ -200,8 +259,102 @@ impl GuideSession {
         true
     }
 
-    /// Re-checks the current step against the system and advances past every
-    /// step that is now complete. Returns true if anything moved.
+    /// The student pressed Enter: ticks the current step's `Confirm`
+    /// conditions. Returns true if there were any to tick.
+    pub fn confirm(&mut self) -> bool {
+        if !self.awaiting_confirm() {
+            return false;
+        }
+        let confirms: Vec<usize> = self
+            .task(self.current())
+            .conditions
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.condition_type, ConditionType::Confirm { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        self.progress.latched.extend(confirms);
+        self.refresh();
+        true
+    }
+
+    /// The current step has a `Confirm` not yet ticked.
+    pub fn awaiting_confirm(&self) -> bool {
+        !self.is_finished()
+            && self
+                .task(self.current())
+                .conditions
+                .iter()
+                .enumerate()
+                .any(|(i, c)| {
+                    matches!(c.condition_type, ConditionType::Confirm { .. })
+                        && !self.progress.latched.contains(&i)
+                })
+    }
+
+    /// What to check on the system for the current step; `None` when it has
+    /// no system conditions (or the course is done).
+    pub fn check_request(&self) -> Option<CheckRequest> {
+        if self.is_finished() {
+            return None;
+        }
+        let conditions: Vec<(usize, Condition)> = self
+            .task(self.current())
+            .conditions
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| is_system_condition(c))
+            .map(|(i, c)| (i, c.clone()))
+            .collect();
+        (!conditions.is_empty()).then(|| CheckRequest {
+            step: self.current(),
+            generation: self.generation,
+            conditions,
+            cwd: self.last_command.as_ref().map(|ev| PathBuf::from(&ev.cwd)),
+            paths: self.paths.clone(),
+        })
+    }
+
+    /// Takes the answers to a `check_request` and advances if the step is now
+    /// complete. Answers for another step are dropped. Returns true if the
+    /// checklist or the step changed.
+    pub fn apply_checks(&mut self, result: CheckResult) -> bool {
+        if self.is_finished() || result.step != self.current() {
+            return false;
+        }
+        let changed = self.checked.as_ref().map(|c| &c.results) != Some(&result.results);
+        self.checked = Some(result);
+        self.refresh() || changed
+    }
+
+    /// Checks the system right here and applies the answers, step after step
+    /// while steps complete. For tests.
+    #[cfg(test)]
+    pub fn check_now(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(req) = self.check_request() {
+            let step = self.current();
+            changed |= self.apply_checks(run_checks(&req));
+            if self.current() == step {
+                break;
+            }
+        }
+        changed | self.refresh()
+    }
+
+    /// How often the current step's system checks run.
+    pub fn poll_interval(&self) -> Duration {
+        if self.is_finished() {
+            return DEFAULT_POLL;
+        }
+        self.task(self.current())
+            .poll
+            .and_then(|p| p.duration())
+            .unwrap_or(DEFAULT_POLL)
+    }
+
+    /// Advances past every step that is now complete, from the latched
+    /// conditions and the latest system checks. Returns true if anything moved.
     pub fn refresh(&mut self) -> bool {
         let mut moved = false;
         while !self.is_finished() && self.step_complete() {
@@ -213,7 +366,14 @@ impl GuideSession {
 
     fn step_complete(&self) -> bool {
         let conditions = &self.task(self.current()).conditions;
-        !conditions.is_empty()
+        // System answers from before the latest command may be stale.
+        let fresh = !conditions.iter().any(is_system_condition)
+            || self
+                .checked
+                .as_ref()
+                .is_some_and(|c| c.step == self.current() && c.generation == self.generation);
+        fresh
+            && !conditions.is_empty()
             && (0..conditions.len()).all(|i| self.condition_met(self.current(), i))
     }
 
@@ -226,8 +386,13 @@ impl GuideSession {
             return false;
         }
         let condition = &self.task(step).conditions[index];
-        if is_event_condition(condition) {
+        if is_latched_condition(condition) {
             return self.progress.latched.contains(&index);
+        }
+        if is_system_condition(condition) {
+            return self.checked.as_ref().is_some_and(|c| {
+                c.step == step && c.results.iter().any(|&(i, ok)| i == index && ok)
+            });
         }
         let cwd = self.last_command.as_ref().map(|ev| Path::new(&ev.cwd));
         matches!(
@@ -257,6 +422,7 @@ impl GuideSession {
         self.last_success = (!message.is_empty()).then_some(message);
 
         self.progress.step += 1;
+        self.checked = None;
         self.progress.latched.clear();
         self.progress.failed_tries = 0;
         self.coach = None;
@@ -329,6 +495,29 @@ pub fn is_event_condition(condition: &Condition) -> bool {
     matches!(
         condition.condition_type,
         ConditionType::CommandMatches { .. } | ConditionType::HistoryContains { .. }
+    )
+}
+
+/// Conditions the guide ticks itself, and keeps ticked for the rest of the
+/// step: commands seen, and `Confirm`.
+pub fn is_latched_condition(condition: &Condition) -> bool {
+    is_event_condition(condition)
+        || matches!(condition.condition_type, ConditionType::Confirm { .. })
+}
+
+/// Conditions that look at the running system and may take seconds: the
+/// guide checks these on a background thread, every `poll`.
+pub fn is_system_condition(condition: &Condition) -> bool {
+    use ConditionType::*;
+    matches!(
+        condition.condition_type,
+        ServiceActive { .. }
+            | ServiceEnabled { .. }
+            | PortListening { .. }
+            | HttpGet { .. }
+            | HostResolves { .. }
+            | HostnameMatches { .. }
+            | Probe { .. }
     )
 }
 
@@ -532,6 +721,7 @@ quests:
         );
         let mut s = GuideSession::new(course(&yaml), "t", None);
         assert!(!s.refresh());
+        assert!(s.check_request().is_none(), "files are checked on the spot");
         fs::create_dir(dir.path().join("work")).unwrap();
         assert!(s.refresh());
         assert!(s.is_finished());
@@ -557,6 +747,109 @@ quests:
 "#;
         let s = GuideSession::new(course(yaml), "t", None);
         assert_eq!(s.current(), 0, "/ exists, but it is not under a root");
+    }
+
+    /// A folder under a temp root, then a command, then a confirmation.
+    fn mixed_course(root: &str) -> String {
+        format!(
+            r#"
+title: T
+mode: guide
+roots: ["{root}"]
+quests:
+  - id: q
+    title: Q
+    chapters:
+      - title: C
+        tasks:
+          - objective: "Make a folder, then list it"
+            description: d
+            poll: "3s"
+            conditions:
+              - type: Probe
+                run: "test -d '{root}/work'"
+              - type: CommandMatches
+                pattern: '^ls'
+          - objective: "Read it"
+            description: d
+            conditions:
+              - type: Confirm
+                prompt: "I read the listing"
+"#
+        )
+    }
+
+    #[test]
+    fn only_system_conditions_are_sent_to_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = GuideSession::new(
+            course(&mixed_course(&dir.path().display().to_string())),
+            "t",
+            None,
+        );
+        let req = s.check_request().expect("step 1 has a system condition");
+        assert_eq!(req.step, 0);
+        assert_eq!(
+            req.conditions.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(s.poll_interval(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn answers_from_before_the_last_command_do_not_complete_a_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = GuideSession::new(
+            course(&mixed_course(&dir.path().display().to_string())),
+            "t",
+            None,
+        );
+        fs::create_dir(dir.path().join("work")).unwrap();
+        let stale = run_checks(&s.check_request().unwrap());
+        s.on_command(&ev("ls", 0));
+        assert!(s.apply_checks(stale), "the checklist changed");
+        assert!(s.condition_met(0, 0), "shown ticked");
+        assert_eq!(s.current(), 0, "but checked before ls ran");
+        let fresh = run_checks(&s.check_request().unwrap());
+        s.apply_checks(fresh);
+        assert_eq!(s.current(), 1);
+    }
+
+    #[test]
+    fn answers_for_another_step_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = GuideSession::new(
+            course(&mixed_course(&dir.path().display().to_string())),
+            "t",
+            None,
+        );
+        let wrong = CheckResult {
+            step: 1,
+            generation: 0,
+            results: vec![(0, true)],
+        };
+        assert!(!s.apply_checks(wrong));
+        assert!(!s.condition_met(0, 0));
+    }
+
+    #[test]
+    fn enter_ticks_a_confirm_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = GuideSession::new(
+            course(&mixed_course(&dir.path().display().to_string())),
+            "t",
+            None,
+        );
+        assert!(!s.awaiting_confirm());
+        assert!(!s.confirm(), "step 1 has nothing to confirm");
+        fs::create_dir(dir.path().join("work")).unwrap();
+        s.on_command(&ev("ls", 0));
+        s.check_now();
+        assert_eq!(s.current(), 1);
+        assert!(s.awaiting_confirm());
+        assert_eq!(s.check_request().map(|r| r.step), None, "nothing to check");
+        assert!(s.confirm());
+        assert!(s.is_finished());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::actions::SetupAction;
 use crate::construct::PathPolicy;
+use crate::probe::{self, Proto, Seconds};
 use crate::state::GameState;
 use anyhow::Context;
 use regex::Regex;
@@ -212,6 +213,9 @@ pub struct Task {
     /// Guide mode: reactions to commands typed during this step.
     #[serde(default)]
     pub coach: Vec<Coach>,
+    /// Guide mode: how often this step's system checks run (default 1 s).
+    #[serde(default)]
+    pub poll: Option<Seconds>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -302,6 +306,55 @@ pub enum ConditionType {
     VarLessThan {
         key: String,
         value: i32,
+    },
+
+    // SYSTEM CHECKS (guide mode, design/guide-mode.md section 5.2)
+    /// `systemctl is-active`.
+    ServiceActive {
+        unit: String,
+    },
+    /// `systemctl is-enabled`.
+    ServiceEnabled {
+        unit: String,
+    },
+    PortListening {
+        port: u16,
+        #[serde(default)]
+        proto: Proto,
+    },
+    /// `status` defaults to 200; the patterns are regexes.
+    HttpGet {
+        url: String,
+        #[serde(default)]
+        status: Option<u16>,
+        #[serde(default)]
+        body_matches: Option<String>,
+        #[serde(default)]
+        header_matches: Option<String>,
+    },
+    /// `to`: `self` (an address of this machine) or an address; missing
+    /// means anywhere. `{hostname}` in `name` is this machine's name.
+    HostResolves {
+        name: String,
+        #[serde(default)]
+        to: Option<String>,
+    },
+    HostnameMatches {
+        pattern: String,
+    },
+    /// `bash -c <run>` as the student; `expect_status` defaults to 0 and
+    /// `timeout` to 2 s.
+    Probe {
+        run: String,
+        #[serde(default)]
+        expect_status: Option<i32>,
+        #[serde(default)]
+        timeout: Option<Seconds>,
+    },
+    /// The student presses Enter in the guide terminal. Never true on its
+    /// own: the guide latches it.
+    Confirm {
+        prompt: String,
     },
 }
 
@@ -461,6 +514,36 @@ impl Condition {
             ConditionType::VarEquals { key, value } => state.get_var(key) == *value,
             ConditionType::VarGreaterThan { key, value } => state.get_var(key) > *value,
             ConditionType::VarLessThan { key, value } => state.get_var(key) < *value,
+
+            // --- SYSTEM CHECKS ---
+            ConditionType::ServiceActive { unit } => probe::service_active(unit),
+            ConditionType::ServiceEnabled { unit } => probe::service_enabled(unit),
+            ConditionType::PortListening { port, proto } => probe::port_listening(*port, *proto),
+            ConditionType::HttpGet {
+                url,
+                status,
+                body_matches,
+                header_matches,
+            } => probe::http_check(
+                url,
+                *status,
+                body_matches.as_deref(),
+                header_matches.as_deref(),
+            ),
+            ConditionType::HostResolves { name, to } => probe::host_resolves(name, to.as_deref()),
+            ConditionType::HostnameMatches { pattern } => probe::hostname_matches(pattern),
+            ConditionType::Probe {
+                run,
+                expect_status,
+                timeout,
+            } => probe::run_probe(
+                run,
+                expect_status.unwrap_or(0),
+                timeout
+                    .and_then(Seconds::duration)
+                    .unwrap_or(probe::PROBE_TIMEOUT),
+            ),
+            ConditionType::Confirm { .. } => false,
         };
 
         if is_valid {

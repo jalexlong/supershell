@@ -737,18 +737,31 @@ const MOCK_GUIDE: &str = concat!(
 struct GuideProcess {
     child: std::process::Child,
     output: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Present when started with `start_with(.., stdin: true)`.
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl GuideProcess {
     fn start(temp: &TempDir, args: &[&str]) -> Self {
+        Self::start_with(temp, args, &[], false)
+    }
+
+    /// `env` is added to the guide's environment; with `stdin`, the test can
+    /// press Enter (`press_enter`).
+    fn start_with(temp: &TempDir, args: &[&str], env: &[(&str, String)], stdin: bool) -> Self {
         use std::io::BufRead;
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_supershell"))
             .env("SUPERSHELL_TEST_MODE", "1")
             .env("XDG_DATA_HOME", temp.path())
             .env("HOME", temp.path())
+            .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
             .arg("guide")
             .args(args)
-            .stdin(std::process::Stdio::null())
+            .stdin(if stdin {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -766,7 +779,12 @@ impl GuideProcess {
                 out.push('\n');
             }
         });
-        let guide = GuideProcess { child, output };
+        let stdin = child.stdin.take();
+        let guide = GuideProcess {
+            child,
+            output,
+            stdin,
+        };
         let active = temp.path().join("run").join("active");
         assert!(
             wait_until(|| active.exists()),
@@ -778,6 +796,13 @@ impl GuideProcess {
 
     fn output(&self) -> String {
         self.output.lock().unwrap().clone()
+    }
+
+    fn press_enter(&mut self) {
+        use std::io::Write;
+        let stdin = self.stdin.as_mut().expect("started with stdin");
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
     }
 
     fn wait_for_output(&self, text: &str) {
@@ -930,4 +955,166 @@ fn guide_refuses_a_game_course() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("is not a guide course"));
+}
+
+/// Kills a background process (a student's server) when the test ends.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// G3's system checks against the real system: a step that completes when a
+/// real `python3 -m http.server` starts (and while it runs), a web page, a
+/// service (a stand-in `systemctl`), a name lookup and the hostname, a probe,
+/// and a step the student confirms with Enter.
+#[test]
+fn guide_checks_the_running_system() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let home = temp.path();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    // systemctl as the guide calls it: `systemctl is-active --quiet -- UNIT`.
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let systemctl = bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        "#!/bin/sh\nfor a; do unit=$a; done\ncase $1 in\n  is-active) [ -e \"$HOME/svc-$unit-active\" ] ;;\n  is-enabled) [ -e \"$HOME/svc-$unit-enabled\" ] ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let course = format!(
+        r#"
+title: "System Checks"
+author: "Supershell Test Suite"
+version: "0.1.0"
+id: system-checks
+mode: guide
+quests:
+  - id: q
+    title: "Part 1"
+    chapters:
+      - title: "Services"
+        tasks:
+          - objective: "Start a web server"
+            description: d
+            command: "python3 -m http.server {port}"
+            poll: "300ms"
+            success_msg: "Server up."
+            conditions:
+              - type: PortListening
+                port: {port}
+          - objective: "Serve a note"
+            description: d
+            success_msg: "Note served."
+            conditions:
+              - type: HttpGet
+                url: "http://127.0.0.1:{port}/note.txt"
+                body_matches: "^hello"
+                header_matches: "(?i)^content-type: text/plain"
+          - objective: "Start the demo service"
+            description: d
+            success_msg: "Service up."
+            conditions:
+              - type: ServiceActive
+                unit: demo
+              - type: ServiceEnabled
+                unit: demo
+          - objective: "Know your names"
+            description: d
+            success_msg: "Names fine."
+            conditions:
+              - type: HostResolves
+                name: localhost
+                to: self
+              - type: HostnameMatches
+                pattern: "."
+          - objective: "Plant a flag"
+            description: d
+            success_msg: "Flag seen."
+            conditions:
+              - type: Probe
+                run: "test -f ~/flag"
+                timeout: "1s"
+          - objective: "Look at it"
+            description: d
+            conditions:
+              - type: Confirm
+                prompt: "I looked"
+"#
+    );
+    let course_path = home.join("system-checks.yaml");
+    fs::write(&course_path, course).unwrap();
+
+    let mut guide = GuideProcess::start_with(
+        &temp,
+        &[course_path.to_str().unwrap()],
+        &[("PATH", path)],
+        true,
+    );
+    guide.wait_for_output("Start a web server");
+    assert!(
+        guide
+            .output()
+            .contains(&format!("something listens on TCP port {port}"))
+    );
+
+    // The student's other terminal.
+    let site = home.join("site");
+    fs::create_dir(&site).unwrap();
+    let _server = KillOnDrop(
+        std::process::Command::new("python3")
+            .args([
+                "-m",
+                "http.server",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+            ])
+            .current_dir(&site)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("python3 runs"),
+    );
+    guide.wait_for_output("✓ Server up.");
+    guide.wait_for_output("Serve a note");
+    assert!(
+        !guide.output().contains("✓ Note served."),
+        "no note yet: a 404 doesn't count"
+    );
+
+    fs::write(site.join("note.txt"), "hello from the Pi\n").unwrap();
+    guide.wait_for_output("✓ Note served.");
+
+    fs::write(home.join("svc-demo-active"), "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        !guide.output().contains("✓ Service up."),
+        "running, but not enabled yet"
+    );
+    fs::write(home.join("svc-demo-enabled"), "").unwrap();
+    guide.wait_for_output("✓ Service up.");
+    guide.wait_for_output("✓ Names fine.");
+
+    fs::write(home.join("flag"), "").unwrap();
+    guide.wait_for_output("✓ Flag seen.");
+    guide.wait_for_output("✗ I looked  (press Enter)");
+
+    guide.press_enter();
+    guide.wait_for_output("⏎ confirmed");
+    assert!(guide.wait_for_exit().success(), "{}", guide.output());
+    assert!(guide.output().contains("System Checks: complete."));
 }

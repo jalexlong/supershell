@@ -4,6 +4,7 @@ mod construct;
 mod engine;
 mod guide;
 mod paths;
+mod probe;
 mod quest;
 mod shell;
 mod state;
