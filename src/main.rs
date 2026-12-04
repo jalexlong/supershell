@@ -2,6 +2,7 @@ pub mod actions;
 mod app;
 mod construct;
 mod engine;
+mod guide;
 mod paths;
 mod quest;
 mod shell;
@@ -10,7 +11,7 @@ mod ui;
 mod world;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use include_dir::{Dir, include_dir};
 use paths::build_app_context;
 use quest::{Course, Library};
@@ -46,6 +47,19 @@ struct Cli {
     status: bool,
     #[arg(long)]
     refresh: bool,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+/// Guide mode (see design/guide-mode.md). The game keeps its flags above.
+#[derive(Subcommand)]
+enum Commands {
+    /// Open the guide screen: shows every command typed in attached terminals
+    Guide,
+    /// Start a shell whose commands the guide can see (use a second terminal)
+    Attach,
+    /// Print the bash hook, for `source <(supershell hook)`
+    Hook,
 }
 
 // --- MAIN ENTRY POINT ---
@@ -59,6 +73,17 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = Cli::parse();
+
+    // Guide mode needs no course library, save file or Construct.
+    match args.command {
+        Some(Commands::Guide) => return guide::run_guide(),
+        Some(Commands::Attach) => return guide::attach::attach(),
+        Some(Commands::Hook) => {
+            print!("{}", guide::HOOK);
+            return Ok(());
+        }
+        None => {}
+    }
 
     let ctx = build_app_context();
 

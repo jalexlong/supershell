@@ -23,6 +23,9 @@ cargo run -- --menu                # open module selector
 cargo run -- --reset --status      # wipe save data and show fresh status
 cargo run -- --validate library/intro.yaml   # validate a YAML module file
 cargo run -- --check "ls"          # simulate a command check (dev only)
+cargo run -- guide                 # guide mode: screen listing commands from attached shells
+cargo run -- attach                # guide mode: a shell (in another terminal) the guide can see
+cargo run -- hook                  # print the bash hook
 ```
 
 ### Running a single test
@@ -57,6 +60,10 @@ cargo run → main.rs → shell::launch_infected_session()
 | `src/actions.rs` | `SetupAction` enum: `CreateDir`, `CreateFile`, `RemovePath`, `ResetWorld` |
 | `src/ui.rs` | Terminal rendering (status card, success/fail messages, cutscenes) |
 | `src/construct.rs` | Sandbox path safety — rejects `..` traversal and absolute paths |
+| `src/guide/mod.rs` | Guide mode (`design/guide-mode.md`): session dir, `supershell guide` screen |
+| `src/guide/attach.rs` | `supershell attach`: bash with the user's RC files plus the hook |
+| `src/guide/events.rs` | Parses and follows the hook's event log |
+| `src/hook.bash` | The `PROMPT_COMMAND` hook: one record per command while a guide runs (bash 3.2+) |
 | `src/app.rs` | Gameplay handlers: `handle_check_command`, `handle_status_display`, `handle_refresh_sequence` |
 | `library/intro.yaml` | Guided orientation arc (`ls`, `cd`, `cat`) — bundled via `include_dir!` |
 | `library/permissions.yaml` | Access control arc (`ls -la`, `chmod`) — bundled via `include_dir!` |

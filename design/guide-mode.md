@@ -1,6 +1,7 @@
 # Guide Mode: Design Document
 
-Draft, 2026-12-03. Status: proposal, nothing built.
+Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log, bare
+guide screen); G2 onward not started.
 
 Guide mode turns Supershell into a step-by-step lab guide. A student keeps one
 terminal open for the guide; it shows the current step, the command to try, and a
@@ -122,7 +123,7 @@ The guide terminal, full screen:
  │  status, cwd, time,   │                │  - owns and writes the save    │
  │  command text         │                │  - draws the screen            │
  └───────────────────────┘                └────────────────────────────────┘
-                     session dir: $XDG_RUNTIME_DIR/supershell/
+            session dir: $XDG_RUNTIME_DIR/supershell-<user>/
                        active    (exists while a guide is running)
                        events    (append-only log, records below)
 ```
@@ -133,8 +134,11 @@ Rules:
    to the event log. That removes any chance of two processes racing on a save file.
 2. **The hook never forks Supershell and never prints.** It is a few lines of bash
    that append one record (4.2). If no guide is running it returns at once.
-3. **The session dir is in `$XDG_RUNTIME_DIR`** (`/run/user/1000`: per user, in
-   memory, cleared on reboot). Progress is not stored there.
+3. **The session dir is `$XDG_RUNTIME_DIR/supershell-<user>`** (Pi: `/run/user/1000`,
+   per user, in memory, cleared on reboot). Without `XDG_RUNTIME_DIR` (macOS) it falls
+   back to `$TMPDIR`, then `/tmp`. Created mode 0700. Progress is not stored there.
+   `guide::session_dir()` in Rust and the default in `hook.bash` must agree;
+   `attach` sidesteps that by writing the Rust value into its RC file.
 4. **Progress lives in the data dir**, one save per guide course:
    `~/.local/share/supershell/guide/<course-id>.json`. Game mode's `save.json` is
    untouched. A reboot (part of Units 3 and 6) loses nothing; the student reopens the
@@ -142,17 +146,16 @@ Rules:
 
 ### 3.1 CLI
 
-Proposed entry points. The current CLI is all flags (`--check`, `--status`); guide mode
-is the moment to add subcommands, keeping the old flags as they are.
+Guide mode uses subcommands; the game keeps its flags (`--check`, `--status`, …).
 
-| Command | What |
-|---|---|
-| `supershell guide <file.yaml>` | Open the guide for a course file (path or `apt.lab` URL, 8.2) |
-| `supershell guide` | Reopen the last guide course |
-| `supershell attach` | Start a hooked bash in this terminal (sources `~/.bashrc` first, so it feels normal) |
-| `supershell hook` | Print `hook.bash`, for `source <(supershell hook)` or the image snippet |
-| `supershell guide --reset <course-id>` | Start a guide course over |
-| `supershell --validate <file.yaml>` | Already exists; extended to guide fields |
+| Command | What | Status |
+|---|---|---|
+| `supershell guide` | G1: a bare screen listing every command from attached terminals. Later: reopen the last guide course | Built (G1 form) |
+| `supershell guide <file.yaml>` | Open the guide for a course file (path or `apt.lab` URL, 8.2) | G2 |
+| `supershell attach` | Start a hooked bash in this terminal (reads `/etc/bash.bashrc` or `/etc/bashrc`, then `~/.bashrc`, so it feels normal; prompt starts with `(guide)`) | Built |
+| `supershell hook` | Print `hook.bash`, for `source <(supershell hook)` or the image snippet | Built |
+| `supershell guide --reset <course-id>` | Start a guide course over | G2 |
+| `supershell --validate <file.yaml>` | Already exists; extended to guide fields | G2 |
 
 ---
 
@@ -174,56 +177,70 @@ the line that just ran, and `history 1` holds its exact text. That covers every
 command, pipeline, `sudo`, builtin and compound line. The hook only observes; it
 never wraps or runs anything.
 
-Sketch of `hook.bash` (embedded in the binary, printed by `supershell hook`). Not yet
-run: it needs bash 5.1+, and the Mac has only bash 3.2. G1 tests it on a Pi.
+The hook is [`src/hook.bash`](../src/hook.bash), embedded in the binary and printed by
+`supershell hook`. Its core:
 
 ```bash
-# Supershell guide hook. Observes only. Safe to source more than once.
-[[ -n ${__ss_loaded-} ]] && return
-__ss_loaded=1
-__ss_dir=${XDG_RUNTIME_DIR:-/tmp}/supershell
-__ss_last=
-
 __ss_hook() {
-  local status=$? pipe="${PIPESTATUS[*]}"     # must be the first line
+  local __ss_st=$? __ss_ps="${PIPESTATUS[*]}" # must be first: the user's status
+  if [[ -z $__ss_started ]]; then             # first prompt: nothing has run yet
+    __ss_started=1
+    __ss_entry && __ss_last=$__ss_n           # remember where history ends
+    return 0
+  fi
   [[ -e $__ss_dir/active ]] || return 0      # no guide running: do nothing
-  local h n cmd
-  h=$(HISTTIMEFORMAT= builtin history 1) || return 0
-  [[ $h =~ ^[[:space:]]*([0-9]+)[*]?[[:space:]]+(.*)$ ]] || return 0
-  n=${BASH_REMATCH[1]} cmd=${BASH_REMATCH[2]}
-  [[ $n == "$__ss_last" ]] && return 0       # bare Enter, or nothing new
-  __ss_last=$n
-  # Fields split by US (0x1f), records ended by RS (0x1e): never typed at a prompt.
-  printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e' \
-    "$$" "$n" "$status" "$pipe" "$EPOCHSECONDS" "$PWD" "$cmd" \
-    >> "$__ss_dir/events" 2>/dev/null
-  return 0
+  __ss_entry || return 0                     # newest history entry: number, time, text
+  [[ $__ss_n != "$__ss_last" ]] || return 0  # bare Enter: nothing new ran
+  __ss_last=$__ss_n
+  printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\036' \
+    "$$" "$__ss_n" "$__ss_st" "$__ss_ps" "$__ss_t" "$PWD" "$__ss_cmd" \
+    >> "$__ss_dir/events" 2> /dev/null
 }
-
-PROMPT_COMMAND=(__ss_hook "${PROMPT_COMMAND[@]}")   # first, so $? is the user's
+PROMPT_COMMAND="__ss_hook${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 ```
 
-Details:
+What G1 settled (tested on macOS bash 3.2; the Pi's bash 5.2 is still untested):
 
 - **Record fields:** shell PID (tells terminals apart), history number, exit status,
-  every pipeline stage's status, time, working directory, command text (may be
-  multi-line).
-- **Cost per prompt with no guide running:** one `[[ -e ]]` test. With a guide
-  running: one `$(history 1)` subshell and one `printf`. Neither is noticeable on a
-  Pi 500.
-- **Repeats and bare Enter:** filtered by history number, so `HISTCONTROL=ignoredups`
-  doesn't double-count and pressing Enter on an empty line sends nothing.
-- **A leading space hides a command** under `ignorespace` (Debian's stock
-  `~/.bashrc` sets `ignoreboth`; check the Pi's). That's an acceptable escape hatch; state checks still see the result.
-- **`PROMPT_COMMAND` as an array** needs bash 5.1+. Parrot 7 is on Debian 13's
-  bash 5.2. Prepending keeps any existing entries (VTE, QTerminal) working.
+  every pipeline stage's status, the time the command was **typed** (bash keeps one
+  per history entry: `HISTTIMEFORMAT='%s' history 1`, on every bash version, so no
+  `EPOCHSECONDS`), working directory after the command, command text (may span lines).
+  Fields split by US (0x1f), records ended by RS (0x1e).
+- **Parsing `history 1` uses parameter expansion, not a regex,** so commands that span
+  lines come through whole on every bash.
+- **`PROMPT_COMMAND` is prepended as a string,** not an array: that works on bash 3.2,
+  and on 5.1+ it replaces only element 0 when another tool made it an array.
+- **`HISTCMD` can't be used** to spot a new command: inside `PROMPT_COMMAND` it stayed
+  at 1 on bash 3.2.
+- **Every command needs its own history entry,** so `attach` sets `HISTCONTROL=` and
+  `HISTIGNORE=` for its shell. With Debian's default `ignoreboth`, re-running the same
+  command (a checker, after a fix) would add no entry and the guide would miss it, and
+  a line starting with a space would vanish. This replaces the earlier idea of the
+  leading space as an escape hatch. The image-wide hook (4.3) will need the same rule
+  while a guide runs.
+- **Old history is ignored two ways.** A shell's first prompt only notes where history
+  ends (entries loaded from `HISTFILE` carry the load time, so a time check alone
+  can't spot them: found in the live test). The guide also drops records typed before
+  it started (a shell that ran commands while no guide was open).
+- **The `active` marker names the guide's pid** (`<pid> <start time>`), and the hook
+  reports only while `kill -0 <pid>` succeeds (a builtin: no fork). A guide whose
+  window was closed can't remove its marker, and without this check every attached
+  shell kept logging to a file nobody reads. The guide applies the same check
+  before saying another guide is running.
+- **The attach RC file must not run `set -o history`:** bash turns history on after the
+  RC file, and turning it on early recorded the RC file's own last line as a command.
+- **Cost per prompt with no guide running:** one `[[ -e ]]` test (plus one
+  `history 1` on the very first prompt). With a guide running: a `read` and a
+  `kill -0` (both builtins), one `$(history 1)` subshell and one `printf`.
 - **The Pis use bash only** (`golden-image/README.md`: "the Pis don't use zsh"), so a
   zsh `precmd` version can wait.
 - **It fixes the `HistoryContains` quirk.** The command is in history by the time the
   hook runs.
 
-The guide reads `events` from its last offset, using inotify when it can and a short
-poll when it can't. A record cut short (no RS at the end) is left for the next read.
+The guide follows `events` from its last offset every 200 ms. A record cut short (no
+RS at the end) waits for the next read; a shorter file means a new session, so it
+reads from the top again. It runs in raw mode so `q` or Ctrl+C can remove the
+`active` marker on the way out; if the terminal refuses raw mode it still runs.
 
 ### 4.3 Connecting terminals
 
@@ -484,7 +501,7 @@ Additive schema and new CLI, so this is a minor bump: **v0.6.0**.
 | # | Milestone | Done when |
 |---|---|---|
 | G0 | Toolchain back on the Mac (`rustup`), quality gate green | `cargo fmt --check && cargo check && cargo test` passes |
-| G1 | `hook.bash`, `supershell attach`, event log, a bare guide screen that lists incoming commands | Typing `ls \| grep x`, `sudo true`, `cd /tmp` in an attached terminal shows all three in the guide |
+| G1 ✓ | `hook.bash`, `supershell attach`, event log, a bare guide screen that lists incoming commands | Typing `ls \| grep x`, `sudo true`, `cd /tmp` in an attached terminal shows all three in the guide. **Done 2026-12-04 on macOS bash 3.2**; still to run on a Pi (bash 5.2) |
 | G2 | Guide engine: `mode`, `roots`, latched `CommandMatches` (+`status`, sudo strip), per-course save, `command`/`reveal`, `coach`, checklist | `mock_guide.yaml` integration tests pass |
 | G3 | State conditions: `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, `Confirm`; polling | Unit tests per condition; a step completes when `python3 -m http.server` starts, while it's still running |
 | G4 | Offline distribution: musl arm64 build, served from `apt.lab`, URL loading | `wget` + `supershell guide http://apt.lab/guide/unit3.yaml` works on one Pi |
