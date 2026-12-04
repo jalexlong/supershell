@@ -240,11 +240,12 @@ pub enum ValidationResult {
 #[serde(tag = "type")]
 pub enum ConditionType {
     // INPUT CHECKS
-    /// `status` (guide mode): the exit status the command must have; default 0.
+    /// `status` (guide mode): the exit status the command must have (a
+    /// number, or `any`); default 0.
     CommandMatches {
         pattern: String,
         #[serde(default)]
-        status: Option<i32>,
+        status: Option<StatusRule>,
     },
     HistoryContains {
         pattern: String,
@@ -356,6 +357,50 @@ pub enum ConditionType {
     Confirm {
         prompt: String,
     },
+}
+
+/// The exit status a `CommandMatches` wants: one number, or `any` (for a
+/// command that is meant to fail, or may be stopped with Ctrl+C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusRule {
+    Code(i32),
+    Any,
+}
+
+impl StatusRule {
+    pub fn allows(self, status: i32) -> bool {
+        match self {
+            StatusRule::Code(code) => code == status,
+            StatusRule::Any => true,
+        }
+    }
+}
+
+impl Serialize for StatusRule {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            StatusRule::Code(code) => s.serialize_i32(*code),
+            StatusRule::Any => s.serialize_str("any"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StatusRule {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Code(i32),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Code(code) => Ok(StatusRule::Code(code)),
+            Raw::Text(t) if t.trim() == "any" => Ok(StatusRule::Any),
+            Raw::Text(t) => Err(serde::de::Error::custom(format!(
+                "bad status {t:?}: use a number or `any`"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
