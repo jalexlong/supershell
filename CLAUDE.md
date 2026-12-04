@@ -24,6 +24,7 @@ cargo run -- --reset --status      # wipe save data and show fresh status
 cargo run -- --validate library/intro.yaml   # validate a YAML module file
 cargo run -- --check "ls"          # simulate a command check (dev only)
 cargo run -- guide tests/fixtures/mock_guide.yaml   # guide mode: open a guide course
+cargo run -- guide http://host/x.yaml   # guide mode: fetch a course (a copy is kept)
 cargo run -- guide                 # guide mode: reopen the last course (--reset starts over)
 cargo run -- attach                # guide mode: a shell (in another terminal) the guide can see
 cargo run -- hook                  # print the bash hook

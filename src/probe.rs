@@ -23,6 +23,8 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PROBE_MAX_SECS: f64 = 30.0;
 /// systemctl answers fast; this only guards against a hung bus.
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A name lookup (`getent`), which can wait on a DNS server that isn't there.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A length of time in a course file: a number of seconds (`2`, `0.5`) or
 /// text with a unit (`"3s"`, `"500ms"`).
@@ -269,8 +271,13 @@ pub struct HttpResponse {
 }
 
 /// One `GET` (HTTP/1.0, so the server closes when done), within `limit` from
-/// first connect to last byte. `None` if anything fails.
+/// first connect to last byte, reading at most 1 MiB. `None` if anything fails.
 pub fn http_get(url: &str, limit: Duration) -> Option<HttpResponse> {
+    http_get_max(url, limit, HTTP_MAX_BYTES)
+}
+
+/// `http_get` reading at most `max_bytes` of the response.
+pub fn http_get_max(url: &str, limit: Duration, max_bytes: u64) -> Option<HttpResponse> {
     let url = parse_http_url(url)?;
     let deadline = Instant::now() + limit;
     let left = || deadline.checked_duration_since(Instant::now());
@@ -292,7 +299,7 @@ pub fn http_get(url: &str, limit: Duration) -> Option<HttpResponse> {
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
-    while (raw.len() as u64) < HTTP_MAX_BYTES {
+    while (raw.len() as u64) < max_bytes {
         stream.set_read_timeout(Some(left()?)).ok()?;
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -301,7 +308,7 @@ pub fn http_get(url: &str, limit: Duration) -> Option<HttpResponse> {
             Err(_) => return None,
         }
     }
-    raw.truncate(HTTP_MAX_BYTES as usize);
+    raw.truncate(max_bytes as usize);
     parse_http_response(&raw)
 }
 
@@ -408,14 +415,97 @@ pub fn host_resolves(name: &str, to: Option<&str>) -> bool {
     } else {
         name.to_string()
     };
-    let Ok(addrs) = (name.trim(), 0).to_socket_addrs() else {
-        return false;
-    };
-    let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+    let ips = resolve_ips(name.trim());
     match target {
         ResolveTarget::Any => !ips.is_empty(),
         ResolveTarget::This => ips.iter().any(|ip| is_local_address(*ip)),
         ResolveTarget::Address(want) => ips.contains(&want),
+    }
+}
+
+/// The addresses `name` resolves to, as the system resolves them. `getent`
+/// goes through the system's resolver plugins (`.local` names over mDNS, for
+/// one), which a static binary can't load itself; without `getent` (a Mac),
+/// Rust's own lookup.
+fn resolve_ips(name: &str) -> Vec<IpAddr> {
+    if name.is_empty() || name.starts_with('-') {
+        return Vec::new();
+    }
+    let mut getent = Command::new("getent");
+    getent.args(["ahosts", "--", name]);
+    match run_with_output(getent, RESOLVE_TIMEOUT) {
+        Ran::Finished(status, out) => {
+            if status.success() {
+                parse_getent_hosts(&out)
+            } else {
+                Vec::new() // 2: not found
+            }
+        }
+        Ran::TimedOut => Vec::new(),
+        Ran::NotStarted => (name, 0)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|a| a.ip()).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// The addresses in `getent ahosts` output (`127.0.0.1  STREAM localhost`).
+pub fn parse_getent_hosts(output: &str) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for ip in output
+        .lines()
+        .filter_map(|l| l.split_whitespace().next()?.parse::<IpAddr>().ok())
+    {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+enum Ran {
+    Finished(ExitStatus, String),
+    TimedOut,
+    /// Not installed, say.
+    NotStarted,
+}
+
+/// Like `run_with_timeout`, keeping what the command prints (up to 64 KiB).
+fn run_with_output(mut cmd: Command, limit: Duration) -> Ran {
+    use std::os::unix::process::CommandExt;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = cmd.spawn() else {
+        return Ran::NotStarted;
+    };
+    let mut stdout = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = (&mut stdout).take(64 * 1024).read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ran::Finished(status, reader.join().unwrap_or_default());
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{}", child.id())])
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ran::TimedOut;
+            }
+        }
     }
 }
 
@@ -643,6 +733,20 @@ mod tests {
         );
         assert!(!host_resolves("localhost", Some("elsewhere")));
         assert_eq!(resolve_target(Some("nope")), None);
+    }
+
+    #[test]
+    fn reads_getent_output() {
+        let out = "127.0.0.1       STREAM localhost\n127.0.0.1       DGRAM\n::1             RAW\n";
+        assert_eq!(
+            parse_getent_hosts(out),
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap()
+            ]
+        );
+        assert_eq!(parse_getent_hosts(""), Vec::<IpAddr>::new());
+        assert!(resolve_ips("--help").is_empty(), "never an option");
     }
 
     #[test]

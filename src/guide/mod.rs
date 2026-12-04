@@ -105,34 +105,140 @@ fn safe_id(id: &str) -> String {
     }
 }
 
-/// `supershell guide [FILE] [--reset]`: open a guide course (or the last one)
-/// and follow the attached terminals until the student quits.
-pub fn run_guide(file: Option<PathBuf>, reset: bool) -> anyhow::Result<()> {
+/// How long fetching a course from a URL may take.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest course file fetched from a URL.
+const FETCH_MAX_BYTES: u64 = 4 << 20;
+
+/// Where a course comes from: `supershell guide <this>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CourseSource {
+    File(PathBuf),
+    /// An `http://` URL (the lab serves courses from `apt.lab`, without TLS).
+    Url(String),
+}
+
+impl CourseSource {
+    fn parse(arg: &str) -> Self {
+        let arg = arg.trim();
+        let lower = arg.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            CourseSource::Url(arg.to_string())
+        } else {
+            CourseSource::File(PathBuf::from(arg))
+        }
+    }
+
+    /// The file name without `.yaml`/`.yml`: the course id when it sets none.
+    fn stem(&self) -> String {
+        let name = match self {
+            CourseSource::File(p) => p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            CourseSource::Url(u) => {
+                let path = u.split(['?', '#']).next().unwrap_or_default();
+                path.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        };
+        name.strip_suffix(".yaml")
+            .or_else(|| name.strip_suffix(".yml"))
+            .unwrap_or(&name)
+            .to_string()
+    }
+}
+
+/// Where a course fetched from `url` is kept, so it opens again when the
+/// server can't be reached.
+fn cached_course_path(guide_dir: &Path, url: &str) -> PathBuf {
+    let name = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let name = name
+        .strip_suffix(".yaml")
+        .or_else(|| name.strip_suffix(".yml"))
+        .unwrap_or(name);
+    guide_dir
+        .join("courses")
+        .join(format!("{}.yaml", safe_id(name)))
+}
+
+/// Fetches a course with one plain HTTP request.
+fn fetch_course(url: &str) -> anyhow::Result<String> {
+    if url.to_ascii_lowercase().starts_with("https://") {
+        anyhow::bail!("{url}: https isn't supported (the lab serves plain http://)");
+    }
+    let resp = crate::probe::http_get_max(url, FETCH_TIMEOUT, FETCH_MAX_BYTES)
+        .with_context(|| format!("Could not fetch {url}"))?;
+    if resp.status != 200 {
+        anyhow::bail!("Could not fetch {url}: the server answered {}", resp.status);
+    }
+    Ok(resp.body)
+}
+
+/// The course's YAML, and a name for it in messages. A URL is fetched and
+/// kept; if fetching fails, the copy kept last time is used.
+fn read_course(source: &CourseSource, guide_dir: &Path) -> anyhow::Result<(String, String)> {
+    match source {
+        CourseSource::File(path) => {
+            let path = fs::canonicalize(path)
+                .with_context(|| format!("Course file not found: {}", path.display()))?;
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            Ok((text, path.display().to_string()))
+        }
+        CourseSource::Url(url) => {
+            let cache = cached_course_path(guide_dir, url);
+            match fetch_course(url) {
+                Ok(text) => {
+                    if let Some(dir) = cache.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    let tmp = cache.with_extension("yaml.tmp");
+                    fs::write(&tmp, &text)?;
+                    fs::rename(&tmp, &cache)?;
+                    Ok((text, url.clone()))
+                }
+                Err(e) => match fs::read_to_string(&cache) {
+                    Ok(text) => {
+                        println!(">> [GUIDE] {e:#}. Using the copy from last time.");
+                        Ok((text, url.clone()))
+                    }
+                    Err(_) => Err(e),
+                },
+            }
+        }
+    }
+}
+
+/// `supershell guide [COURSE] [--reset]`: open a guide course (a file or an
+/// http:// URL; the last one if none) and follow the attached terminals until
+/// the student quits.
+pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> {
     let guide_dir = build_app_context().guide_dir;
     let last_path = guide_dir.join("last");
 
-    let course_path = match file {
-        Some(f) => f,
+    let source = match course_arg {
+        Some(arg) => CourseSource::parse(&arg),
         None => match fs::read_to_string(&last_path) {
-            Ok(p) => PathBuf::from(p.trim()),
-            Err(_) => {
-                println!(">> [GUIDE] Usage: supershell guide <course.yaml>");
+            Ok(p) if !p.trim().is_empty() => CourseSource::parse(&p),
+            _ => {
+                println!(">> [GUIDE] Usage: supershell guide <course.yaml or http:// URL>");
                 return Ok(());
             }
         },
     };
-    let course_path = fs::canonicalize(&course_path)
-        .with_context(|| format!("Course file not found: {}", course_path.display()))?;
-    let course = Course::load(&course_path)?;
+    let (text, name) = read_course(&source, &guide_dir)?;
+    let course: Course =
+        serde_yml::from_str(&text).with_context(|| format!("{name} is not a course file"))?;
     if course.mode != Mode::Guide {
-        anyhow::bail!(
-            "{} is not a guide course (it needs `mode: guide`)",
-            course_path.display()
-        );
+        anyhow::bail!("{name} is not a guide course (it needs `mode: guide`)");
     }
     let problems = validate::guide_problems(&course);
     if !problems.is_empty() {
-        println!(">> [GUIDE] {} has problems:", course_path.display());
+        println!(">> [GUIDE] {name} has problems:");
         for p in &problems {
             println!("   - {p}");
         }
@@ -142,10 +248,7 @@ pub fn run_guide(file: Option<PathBuf>, reset: bool) -> anyhow::Result<()> {
         eprintln!(">> [WARN] {w}");
     }
 
-    let stem = course_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let stem = source.stem();
     let id = safe_id(course.id.as_deref().unwrap_or(&stem));
     let progress_path = guide_dir.join(format!("{id}.json"));
     if reset && progress_path.exists() {
@@ -153,7 +256,12 @@ pub fn run_guide(file: Option<PathBuf>, reset: bool) -> anyhow::Result<()> {
         println!(">> [GUIDE] Progress for {id} reset.");
     }
     fs::create_dir_all(&guide_dir).context("Failed to create the guide data dir")?;
-    fs::write(&last_path, course_path.to_string_lossy().as_bytes())?;
+    // The file's full path, or the URL, for a bare `supershell guide`.
+    let remembered = match &source {
+        CourseSource::File(_) => name.clone(),
+        CourseSource::Url(url) => url.clone(),
+    };
+    fs::write(&last_path, remembered.as_bytes())?;
 
     let session = GuideSession::new(course, &id, GuideProgress::load(&progress_path));
     session.progress.save(&progress_path)?;
@@ -566,6 +674,46 @@ mod tests {
     fn shows_multiline_commands_on_one_line() {
         let line = format_event(&ev("/", "echo \"a\nb\"", 0, vec![0]), "T1", None, false);
         assert!(line.contains("echo \"a ↵ b\""));
+    }
+
+    #[test]
+    fn course_sources_are_files_or_urls() {
+        assert_eq!(
+            CourseSource::parse("http://apt.lab/guide/unit3.yaml"),
+            CourseSource::Url("http://apt.lab/guide/unit3.yaml".into())
+        );
+        assert_eq!(
+            CourseSource::parse("HTTPS://x/y"),
+            CourseSource::Url("HTTPS://x/y".into())
+        );
+        assert_eq!(
+            CourseSource::parse("lessons/http.yaml"),
+            CourseSource::File("lessons/http.yaml".into())
+        );
+    }
+
+    #[test]
+    fn course_stems_drop_the_extension_and_the_query() {
+        let stem = |s: &str| CourseSource::parse(s).stem();
+        assert_eq!(stem("http://apt.lab/guide/unit3.yaml"), "unit3");
+        assert_eq!(stem("http://apt.lab/guide/unit3.yml?v=2"), "unit3");
+        assert_eq!(stem("~/lessons/unit-4.yaml"), "unit-4");
+        assert_eq!(stem("http://apt.lab/"), "apt.lab");
+    }
+
+    #[test]
+    fn fetched_courses_are_kept_under_a_safe_name() {
+        let path = cached_course_path(Path::new("/data/guide"), "http://apt.lab/guide/unit3.yaml");
+        assert_eq!(
+            path,
+            Path::new("/data/guide/courses/apt.lab_guide_unit3.yaml")
+        );
+    }
+
+    #[test]
+    fn https_is_refused_before_connecting() {
+        let err = fetch_course("https://apt.lab/guide/unit3.yaml").unwrap_err();
+        assert!(err.to_string().contains("https isn't supported"), "{err}");
     }
 
     #[test]

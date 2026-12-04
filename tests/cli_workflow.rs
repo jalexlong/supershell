@@ -1118,3 +1118,75 @@ quests:
     assert!(guide.wait_for_exit().success(), "{}", guide.output());
     assert!(guide.output().contains("System Checks: complete."));
 }
+
+/// A `python3 -m http.server` serving `dir` on a free port, like `apt.lab`.
+fn serve_folder(dir: &std::path::Path) -> (u16, KillOnDrop) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let server = KillOnDrop(
+        std::process::Command::new("python3")
+            .args([
+                "-m",
+                "http.server",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+            ])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("python3 runs"),
+    );
+    assert!(
+        wait_until(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()),
+        "server never started"
+    );
+    (port, server)
+}
+
+/// G4: `supershell guide http://…` fetches the course, remembers the URL, and
+/// opens the copy it kept when the server is gone.
+#[test]
+fn guide_opens_a_course_from_a_url_and_keeps_a_copy() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let site = temp.path().join("site");
+    fs::create_dir_all(site.join("guide")).unwrap();
+    fs::copy(MOCK_GUIDE, site.join("guide").join("mock.yaml")).unwrap();
+    let (port, server) = serve_folder(&site);
+    let url = format!("http://127.0.0.1:{port}/guide/mock.yaml");
+
+    let guide = GuideProcess::start(&temp, &[&url]);
+    guide.wait_for_output("Make a work folder");
+    drop(guide);
+    drop(server);
+
+    let guide = GuideProcess::start(&temp, &[]);
+    guide.wait_for_output("Using the copy from last time.");
+    guide.wait_for_output("Make a work folder");
+    run_attached(&temp, "mkdir ~/work\n");
+    guide.wait_for_output("✓ Folder made.");
+    drop(guide);
+    assert_eq!(
+        guide_progress(&temp)["step"],
+        1,
+        "progress saved by course id"
+    );
+}
+
+#[test]
+fn guide_reports_a_missing_course_at_a_url() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let site = temp.path().join("site");
+    fs::create_dir(&site).unwrap();
+    let (port, _server) = serve_folder(&site);
+    test_env(&mut supershell(), &temp)
+        .env("HOME", temp.path())
+        .args(["guide", &format!("http://127.0.0.1:{port}/nope.yaml")])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("the server answered 404"));
+}
