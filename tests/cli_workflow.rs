@@ -541,3 +541,41 @@ fn hint_resets_on_task_success() {
         "failure_count should be 0 or absent after a successful task: {save_json}"
     );
 }
+
+// ── Test isolation ───────────────────────────────────────────────────────────
+
+/// In test mode the Construct must live beside the test's save data
+/// (`$XDG_DATA_HOME/Construct`), never in the real home folder. Tests run in
+/// parallel, so a shared `~/Construct` let one test's ResetWorld delete files
+/// another test was creating.
+#[test]
+fn test_mode_keeps_construct_out_of_home() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let fake_home = TempDir::new().expect("failed to create fake home");
+
+    // intro.yaml's first chapter runs ResetWorld and builds Memory_Bank/.
+    let mut reset = supershell();
+    test_env(&mut reset, &temp)
+        .env("HOME", fake_home.path())
+        .arg("--reset")
+        .arg("--status")
+        .assert()
+        .success();
+
+    let mut check = supershell();
+    test_env(&mut check, &temp)
+        .env("HOME", fake_home.path())
+        .arg("--check")
+        .arg("ls")
+        .assert()
+        .code(2);
+
+    assert!(
+        temp.path().join("Construct").join("Memory_Bank").is_dir(),
+        "the world should be built under $XDG_DATA_HOME/Construct"
+    );
+    assert!(
+        !fake_home.path().join("Construct").exists(),
+        "test mode must not create ~/Construct"
+    );
+}
