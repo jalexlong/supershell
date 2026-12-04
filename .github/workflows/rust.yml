@@ -13,6 +13,7 @@ jobs:
   quality-gate:
     # arm64 too: the lab's Raspberry Pis are arm64 Linux.
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}

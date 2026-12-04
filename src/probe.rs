@@ -110,7 +110,7 @@ pub fn run_with_timeout(mut cmd: Command, limit: Duration) -> Option<ExitStatus>
             _ => {
                 // The group: a probe's `sleep` or pipeline goes with it.
                 let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{}", child.id())])
+                    .args(["-s", "KILL", "--", &format!("-{}", child.id())])
                     .stderr(Stdio::null())
                     .status();
                 let _ = child.kill();
@@ -498,7 +498,7 @@ fn run_with_output(mut cmd: Command, limit: Duration) -> Ran {
             }
             _ => {
                 let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{}", child.id())])
+                    .args(["-s", "KILL", "--", &format!("-{}", child.id())])
                     .stderr(Stdio::null())
                     .status();
                 let _ = child.kill();
