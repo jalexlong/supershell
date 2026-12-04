@@ -533,10 +533,11 @@ pub fn event_matches(
     let ConditionType::CommandMatches { pattern, status } = &condition.condition_type else {
         return false;
     };
-    status
-        .or(default_status)
-        .is_none_or(|want| ev.status == want)
-        && Regex::new(pattern).is_ok_and(|re| re.is_match(&normalize_for_match(&ev.command)))
+    let status_ok = match status {
+        Some(rule) => rule.allows(ev.status),
+        None => default_status.is_none_or(|want| ev.status == want),
+    };
+    status_ok && Regex::new(pattern).is_ok_and(|re| re.is_match(&normalize_for_match(&ev.command)))
 }
 
 #[cfg(test)]
@@ -637,6 +638,32 @@ quests:
         assert_eq!(
             s.completed,
             vec!["Found it.", "Routes too.\n\nChapter done."]
+        );
+    }
+
+    #[test]
+    fn status_any_takes_a_failed_command() {
+        let yaml = r#"
+title: T
+mode: guide
+quests:
+  - id: q
+    title: Q
+    chapters:
+      - title: C
+        tasks:
+          - objective: "Try the internet"
+            description: d
+            conditions:
+              - type: CommandMatches
+                pattern: '^ping .*1\.1\.1\.1'
+                status: any
+"#;
+        let mut s = GuideSession::new(course(yaml), "t", None);
+        s.on_command(&ev("ping -c 3 1.1.1.1", 1));
+        assert!(s.is_finished());
+        assert!(
+            serde_yml::from_str::<Course>(&yaml.replace("status: any", "status: some")).is_err()
         );
     }
 

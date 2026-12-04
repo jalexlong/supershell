@@ -3,8 +3,8 @@
 Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log); G2
 built 2026-12-04 (guide courses, step card, save, validation; see 6.1); G3 built
 2026-12-04 (system checks, polling, `Confirm`; see 6.2); G4 built 2026-12-04
-(URL loading, arm64 binary from CI; see 6.3), still to run on a Pi; G5 onward not
-started.
+(URL loading, arm64 binary from CI; see 6.3), still to run on a Pi; G5 in progress
+(Unit 3 course written and dry-run on the Mac; see 6.4).
 
 Guide mode turns Supershell into a step-by-step lab guide. A student keeps one
 terminal open for the guide; it shows the current step, the command to try, and a
@@ -289,7 +289,7 @@ Implemented in Rust where reading the system is easy; `Probe` covers the rest.
 
 | Condition | Fields | How it's checked |
 |---|---|---|
-| `CommandMatches` (extended) | `pattern`, optional `status` | Regex on the command text with a leading `sudo` dropped, whitespace collapsed and trailing slashes on paths dropped (always, in guide mode). `status` defaults to `0` in step conditions (a failed command doesn't count) and to *any* in coach rules (coaching often reacts to failures). Built (G2) |
+| `CommandMatches` (extended) | `pattern`, optional `status` | Regex on the command text with a leading `sudo` dropped, whitespace collapsed and trailing slashes on paths dropped (always, in guide mode). `status` defaults to `0` in step conditions (a failed command doesn't count) and to *any* in coach rules (coaching often reacts to failures); `status: any` takes any exit status in a step too. Built (G2; `any` in G5) |
 | `ServiceActive` | `unit` | `systemctl is-active --quiet <unit>`. Built (G3) |
 | `ServiceEnabled` | `unit` | `systemctl is-enabled --quiet <unit>`. Built (G3) |
 | `PortListening` | `port`, optional `proto` (tcp/udp) | Read `/proc/net/tcp` and `/proc/net/tcp6` (state `0A`). No root, no `ss`. Built (G3) |
@@ -395,6 +395,28 @@ quests:
 `CreateDir` and `CreateFile` under a root (for example a starter `~/unit5/site/`),
 and never over an existing file. `ResetWorld` and `RemovePath` stay refused. Guide
 mode must never delete a student's work.
+
+### 6.4 What the G5 pilot settled so far
+
+- **The Unit 3 course** lives in offline-lab-infra at
+  `router/files/srv/lab/guide/unit3.yaml`, served at `http://apt.lab/guide/unit3.yaml`
+  (not `lessons/guide/`: everything `apt.lab` serves sits under `router/files/srv/lab/`).
+  34 steps, one quest per handout part, plus "Getting started" (attach a second
+  terminal, make `~/unit3`). Its last steps go past ARENA READY: the arena map and the
+  reflections.
+- **`status: any`** on a step's `CommandMatches`: Unit 3 needs it for commands meant to
+  fail or be stopped (`ping 1.1.1.1`, `host parrot.lab`, a slow sweep stopped with
+  Ctrl+C).
+- **`reveal: always`** for this course, with `hint` on three late steps that reuse
+  earlier commands. First-word reveal (`first`) would hide `ip link` after `ip -4 addr`,
+  though it's new; the handout shows every command anyway.
+- **Probes stand in for the checker's card checks** (each card line against the real
+  value, the neighbor's MAC against `ip neigh`), and only read. `check-unit3` stays
+  the gate.
+- **Portable shell in probes:** mawk and BSD awk reject `/[/]/` in a regex literal;
+  use `split($4, a, "/")`.
+- **Dry run on the Mac** with stand-ins for `ip`, `nmcli`, `hostname`, `getent`,
+  `host`, `ping` and `/sys`: all 34 steps tick in order; wrong answers don't.
 
 ### 6.3 What G4 settled
 

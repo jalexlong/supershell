@@ -4,6 +4,7 @@
 
 ## Unreleased — Guide Mode G1 to G4
 
+- `CommandMatches` takes `status: any` in guide steps, for commands that are meant to fail or may be stopped with Ctrl+C (found writing the Unit 3 pilot course, G5).
 - **Courses from a URL** (milestone G4): `supershell guide http://apt.lab/guide/unit3.yaml` fetches the course over plain HTTP, remembers the URL, and keeps a copy that opens when the server can't be reached.
 - **A static arm64 Linux binary** for Raspberry Pis, built by CI on every push (`supershell-linux-arm64` artifact) and attached to releases. CI also runs the tests on arm64.
 - `HostResolves` asks `getent` when it exists, so `.local` (mDNS) names resolve as they do for other programs.
