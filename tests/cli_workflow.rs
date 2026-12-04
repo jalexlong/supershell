@@ -724,3 +724,210 @@ fn attached_shell_ignores_a_dead_guides_marker() {
 
     assert!(read_guide_events(&temp).is_empty());
 }
+
+// ── Guide mode G2 (guide courses, end to end) ────────────────────────────────
+
+const MOCK_GUIDE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/mock_guide.yaml"
+);
+
+/// A `supershell guide` running in the background with no terminal, so it
+/// prints plain output (collected here) and exits when the course is done.
+struct GuideProcess {
+    child: std::process::Child,
+    output: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl GuideProcess {
+    fn start(temp: &TempDir, args: &[&str]) -> Self {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_supershell"))
+            .env("SUPERSHELL_TEST_MODE", "1")
+            .env("XDG_DATA_HOME", temp.path())
+            .env("HOME", temp.path())
+            .arg("guide")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("guide starts");
+        let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = output.clone();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let mut out = sink.lock().unwrap();
+                out.push_str(&line);
+                out.push('\n');
+            }
+        });
+        let guide = GuideProcess { child, output };
+        let active = temp.path().join("run").join("active");
+        assert!(
+            wait_until(|| active.exists()),
+            "guide never became active:\n{}",
+            guide.output()
+        );
+        guide
+    }
+
+    fn output(&self) -> String {
+        self.output.lock().unwrap().clone()
+    }
+
+    fn wait_for_output(&self, text: &str) {
+        assert!(
+            wait_until(|| self.output().contains(text)),
+            "guide never printed {text:?}:\n{}",
+            self.output()
+        );
+    }
+
+    /// Waits for the guide to exit by itself (it does when the course is done).
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let mut status = None;
+        wait_until(|| {
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap_or_else(|| panic!("guide did not exit:\n{}", self.output()))
+    }
+}
+
+impl Drop for GuideProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Polls for up to 10 seconds.
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    done()
+}
+
+/// Types `script` into a fresh attached shell (HOME is the temp folder).
+fn run_attached(temp: &TempDir, script: &str) {
+    let mut attach = supershell();
+    test_env(&mut attach, temp)
+        .env("HOME", temp.path())
+        .env("HISTFILE", temp.path().join("history"))
+        .env_remove("SUPERSHELL_ATTACHED")
+        .arg("attach")
+        .write_stdin(format!("sudo() {{ \"$@\"; }}\n{script}exit\n"))
+        .assert()
+        .success();
+}
+
+fn guide_progress(temp: &TempDir) -> serde_json::Value {
+    let path = temp
+        .path()
+        .join("supershell")
+        .join("guide")
+        .join("mock-guide.json");
+    serde_json::from_str(&fs::read_to_string(path).expect("progress saved")).unwrap()
+}
+
+/// The whole mock course, driven by real attached shells: a folder (state), a
+/// coached wrong try, a file under a root, `sudo ls` (sudo ignored when
+/// matching) and `false` (needs exit status 1).
+#[test]
+fn guide_course_completes_end_to_end() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let mut guide = GuideProcess::start(&temp, &[MOCK_GUIDE]);
+    guide.wait_for_output("Make a work folder");
+    assert!(guide.output().contains("│ mkdir ~/work │"));
+
+    run_attached(&temp, "mkdir ~/work\ntouch ~/work/note.txt\n");
+    guide.wait_for_output("▸ touch makes an empty file.");
+    assert!(guide.output().contains("✓ Folder made."));
+    assert_eq!(guide_progress(&temp)["step"], 1);
+
+    run_attached(
+        &temp,
+        "echo hello > ~/work/note.txt\nsudo ls ~/work\nfalse\n",
+    );
+    let status = guide.wait_for_exit();
+    let out = guide.output();
+    assert!(status.success(), "guide failed:\n{out}");
+    for expected in [
+        "✓ Note written.\n  \n  Files chapter complete.",
+        "✓ Listed.",
+        "✓ Failed, as asked.",
+        "Guide complete. Every step is done.",
+        "Mock Guide: complete.",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+    let progress = guide_progress(&temp);
+    assert_eq!(progress["finished"], true);
+    assert_eq!(progress["step"], 4);
+}
+
+/// Progress survives a guide that is killed, `supershell guide` with no file
+/// reopens the last course, and `--reset` starts it over.
+#[test]
+fn guide_resumes_where_it_stopped_and_resets() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let guide = GuideProcess::start(&temp, &[MOCK_GUIDE]);
+    run_attached(
+        &temp,
+        "mkdir ~/work\necho hello > ~/work/note.txt\nsudo ls ~/work\n",
+    );
+    guide.wait_for_output("Fail on purpose");
+    drop(guide); // killed, not quit
+
+    // Step 4 (an event step) is where it was: the save, not the file system, says so.
+    let reopened = GuideProcess::start(&temp, &[]);
+    reopened.wait_for_output("Part 1: Basics · step 4 of 4");
+    let out = reopened.output();
+    assert!(out.contains("Fail on purpose"));
+    assert!(!out.contains("│ false │"), "reveal: hint hides it:\n{out}");
+    assert!(out.contains("(press h to see the command)"));
+    drop(reopened);
+
+    let reset = GuideProcess::start(&temp, &[MOCK_GUIDE, "--reset"]);
+    // ~/work and the note still exist, so steps 1 and 2 pass again at once.
+    reset.wait_for_output("step 3 of 4");
+    assert!(reset.output().contains("Progress for mock-guide reset."));
+}
+
+#[test]
+fn validate_reports_a_good_guide_course() {
+    let mut validate = supershell();
+    validate
+        .arg("--validate")
+        .arg(MOCK_GUIDE)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "Guide course: no problems found.",
+        ));
+}
+
+#[test]
+fn guide_refuses_a_game_course() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let mut guide = supershell();
+    test_env(&mut guide, &temp)
+        .arg("guide")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mock_quest.yaml"
+        ))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("is not a guide course"));
+}

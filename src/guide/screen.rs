@@ -1,0 +1,350 @@
+//! Draws the guide's step card (design/guide-mode.md, section 2). Returns
+//! lines, so it is the same for the full-screen guide, plain output and tests.
+
+use super::format_event;
+use super::session::GuideSession;
+use crate::quest::{Condition, ConditionType};
+use textwrap::{Options, fill};
+
+/// Widest the card grows, however wide the terminal.
+const MAX_WIDTH: usize = 80;
+
+pub struct CardOptions<'a> {
+    /// Terminal columns.
+    pub width: usize,
+    pub color: bool,
+    /// For showing `~` instead of the home folder.
+    pub home: Option<&'a str>,
+    /// Show the key help line (full-screen guide only).
+    pub keys: bool,
+    /// Show the last step's success message at the top (plain output prints
+    /// every success message itself).
+    pub success: bool,
+}
+
+/// The card for step `view`; `view >= step_count()` is the "all done" card.
+pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<String> {
+    let width = opts.width.clamp(30, MAX_WIDTH);
+    let text_width = width - 4;
+    let paint = |code: &str, text: &str| {
+        if opts.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    };
+    let wrap = |text: &str| -> Vec<String> {
+        let o = Options::new(text_width)
+            .initial_indent("  ")
+            .subsequent_indent("  ");
+        fill(text.trim(), o).lines().map(str::to_string).collect()
+    };
+    let rule = paint("90", &format!("  {}", "─".repeat(width - 4)));
+
+    let mut lines = Vec::new();
+    let total = s.step_count();
+    let done = view >= total;
+
+    // Header: course title on the left, where we are on the right.
+    let title = s.course().title.to_uppercase();
+    let place = if done {
+        "complete".to_string()
+    } else {
+        format!("{} · step {} of {}", s.quest(view).title, view + 1, total)
+    };
+    let gap = width
+        .saturating_sub(4 + title.chars().count() + place.chars().count())
+        .max(2);
+    lines.push(format!(
+        "  {}{}{}",
+        paint("1;36", &title),
+        " ".repeat(gap),
+        paint("90", &place)
+    ));
+    lines.push(rule.clone());
+
+    if opts.success
+        && view == s.current()
+        && let Some(msg) = &s.last_success
+    {
+        for line in wrap(&format!("✓ {msg}")) {
+            lines.push(paint("32", &line));
+        }
+        lines.push(String::new());
+    }
+
+    if done {
+        lines.push(paint("1", "  Guide complete. Every step is done."));
+    } else {
+        if view < s.current() {
+            lines.push(paint("90", "  (an earlier step: press → to come back)"));
+            lines.push(String::new());
+        }
+        if s.starts_chapter(view) {
+            let chapter = s.chapter(view);
+            lines.push(paint("1;35", &format!("  {}", chapter.title)));
+            if !chapter.intro.trim().is_empty() {
+                lines.extend(wrap(&chapter.intro));
+            }
+            lines.push(String::new());
+        }
+
+        let task = s.task(view);
+        lines.push(paint("1", &format!("  {}", task.objective)));
+        if !task.description.trim().is_empty() {
+            lines.extend(wrap(&task.description));
+        }
+
+        if s.command_visible(view)
+            && let Some(command) = &task.command
+        {
+            lines.push(String::new());
+            lines.extend(
+                command_box(command, width)
+                    .into_iter()
+                    .map(|l| paint("36", &l)),
+            );
+        } else if task.command.is_some() && view == s.current() {
+            lines.push(paint("90", "  (press h to see the command)"));
+        }
+
+        if s.hint_visible(view) {
+            lines.push(String::new());
+            for line in wrap(&format!("Hint: {}", task.hint)) {
+                lines.push(paint("33", &line));
+            }
+        }
+
+        lines.push(String::new());
+        for (i, condition) in task.conditions.iter().enumerate() {
+            let label = condition_label(condition);
+            if s.condition_met(view, i) {
+                lines.push(format!("  {} {label}", paint("32", "✓")));
+            } else {
+                lines.push(format!("  {} {}", paint("90", "✗"), label));
+            }
+        }
+
+        if view == s.current()
+            && let Some(coach) = &s.coach
+        {
+            lines.push(String::new());
+            for line in wrap(&format!("▸ {coach}")) {
+                lines.push(paint("33", &line));
+            }
+        }
+    }
+
+    lines.push(rule);
+    if let Some(ev) = &s.last_command {
+        lines.push(format_event(ev, "last", opts.home, opts.color));
+    }
+    if opts.keys {
+        let keys = if done {
+            "  [←] look back   [q] quit (progress is saved)"
+        } else {
+            "  [h] hint   [←/→] earlier steps   [q] quit (progress is saved)"
+        };
+        lines.push(paint("90", keys));
+    }
+    lines
+}
+
+/// The command in a box that fits `width` columns: long lines wrap at spaces
+/// (a word longer than the box is split).
+fn command_box(command: &str, width: usize) -> Vec<String> {
+    let max_text = width.saturating_sub(8).max(10); // "    │ " … " │"
+    let rows: Vec<String> = command
+        .trim()
+        .lines()
+        .flat_map(|line| {
+            // Break only at spaces: a break inside a path would read as a space.
+            let o = Options::new(max_text)
+                .break_words(true)
+                .word_separator(textwrap::WordSeparator::AsciiSpace);
+            textwrap::wrap(line, o)
+                .into_iter()
+                .map(|r| r.into_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let inner = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) + 2;
+    let mut out = vec![format!("    ┌{}┐", "─".repeat(inner))];
+    for row in rows {
+        let pad = inner - 1 - row.chars().count();
+        out.push(format!("    │ {row}{}│", " ".repeat(pad)));
+    }
+    out.push(format!("    └{}┘", "─".repeat(inner)));
+    out
+}
+
+/// The checklist text: the condition's `label`, or one made from it.
+pub fn condition_label(condition: &Condition) -> String {
+    if let Some(label) = &condition.label {
+        return label.clone();
+    }
+    match &condition.condition_type {
+        ConditionType::CommandMatches { pattern, .. } => {
+            format!("ran a command matching {pattern}")
+        }
+        ConditionType::HistoryContains { pattern } => format!("history has {pattern}"),
+        ConditionType::PathExists { path } => format!("{path} exists"),
+        ConditionType::PathMissing { path } => format!("{path} is gone"),
+        ConditionType::IsDirectory { path } => format!("{path} is a folder"),
+        ConditionType::IsFile { path } => format!("{path} is a file"),
+        ConditionType::IsExecutable { path } => format!("{path} can be run"),
+        ConditionType::FileContains { path, pattern } => format!("{path} has {pattern}"),
+        ConditionType::FileNotContains { path, pattern } => format!("{path} has no {pattern}"),
+        ConditionType::FileEmpty { path } => format!("{path} is empty"),
+        ConditionType::WorkingDir { path } => format!("you are in {path}"),
+        ConditionType::EnvVar { name, value } => format!("${name} is {value}"),
+        ConditionType::FlagIsTrue { key } => format!("{key} is set"),
+        ConditionType::VarEquals { key, value } => format!("{key} is {value}"),
+        ConditionType::VarGreaterThan { key, value } => format!("{key} is over {value}"),
+        ConditionType::VarLessThan { key, value } => format!("{key} is under {value}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guide::events::CommandEvent;
+
+    const COURSE: &str = r#"
+title: Unit 3
+mode: guide
+quests:
+  - id: q
+    title: "Part 1: Your Pi's ID"
+    chapters:
+      - title: "Addresses"
+        intro: "Every machine on a network has an address."
+        tasks:
+          - objective: "Find your address"
+            description: "ip shows the addresses of this Pi."
+            command: "ip -4 addr"
+            hint: "Two letters, then -4, then addr."
+            conditions:
+              - type: CommandMatches
+                pattern: '^ip (-4 )?a'
+                label: "ran ip -4 addr"
+            coach:
+              - when: { type: CommandMatches, pattern: '^ifconfig' }
+                say: "ifconfig is the old tool. Try ip."
+          - objective: "Find it again"
+            description: d
+            command: "ip a"
+            success_msg: "Twice."
+            conditions:
+              - type: CommandMatches
+                pattern: '^ip a$'
+"#;
+
+    fn session() -> GuideSession {
+        GuideSession::new(serde_yml::from_str(COURSE).unwrap(), "u3", None)
+    }
+
+    fn plain(s: &GuideSession, view: usize) -> String {
+        let opts = CardOptions {
+            width: 80,
+            color: false,
+            home: None,
+            keys: true,
+            success: true,
+        };
+        card_lines(s, view, &opts).join("\n")
+    }
+
+    fn ev(command: &str, status: i32) -> CommandEvent {
+        CommandEvent {
+            shell_pid: 1,
+            history_number: 1,
+            status,
+            pipe_status: vec![status],
+            entered_at: 0,
+            cwd: "/".into(),
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn first_step_shows_chapter_objective_command_and_checklist() {
+        let card = plain(&session(), 0);
+        assert!(card.contains("UNIT 3"));
+        assert!(card.contains("Part 1: Your Pi's ID · step 1 of 2"));
+        assert!(card.contains("Addresses"));
+        assert!(card.contains("Every machine on a network has an address."));
+        assert!(card.contains("Find your address"));
+        assert!(card.contains("│ ip -4 addr │"));
+        assert!(card.contains("✗ ran ip -4 addr"));
+        assert!(!card.contains("Hint:"));
+    }
+
+    #[test]
+    fn coach_and_hint_appear_on_the_card() {
+        let mut s = session();
+        s.on_command(&ev("ifconfig", 127));
+        s.hint_open = true;
+        let card = plain(&s, 0);
+        assert!(card.contains("▸ ifconfig is the old tool. Try ip."));
+        assert!(card.contains("Hint: Two letters, then -4, then addr."));
+        assert!(card.contains("last  /  $ ifconfig   ✗ 127"));
+    }
+
+    #[test]
+    fn a_repeated_command_word_is_hidden_until_h() {
+        let mut s = session();
+        s.on_command(&ev("ip -4 addr", 0));
+        let card = plain(&s, 1);
+        assert!(!card.contains("│ ip a │"));
+        assert!(card.contains("(press h to see the command)"));
+    }
+
+    #[test]
+    fn earlier_steps_show_ticked_and_say_so() {
+        let mut s = session();
+        s.on_command(&ev("ip -4 addr", 0));
+        let card = plain(&s, 0);
+        assert!(card.contains("(an earlier step: press → to come back)"));
+        assert!(card.contains("✓ ran ip -4 addr"));
+    }
+
+    #[test]
+    fn the_last_step_leads_to_the_complete_card() {
+        let mut s = session();
+        s.on_command(&ev("ip -4 addr", 0));
+        s.on_command(&ev("ip a", 0));
+        assert!(s.is_finished());
+        let card = plain(&s, s.current());
+        assert!(card.contains("complete"));
+        assert!(card.contains("✓ Twice."));
+        assert!(card.contains("Guide complete. Every step is done."));
+        assert!(card.contains("[←] look back"));
+    }
+
+    #[test]
+    fn command_box_fits_its_text() {
+        assert_eq!(
+            command_box("ls", 80),
+            vec!["    ┌────┐", "    │ ls │", "    └────┘"]
+        );
+    }
+
+    #[test]
+    fn command_box_wraps_to_the_card_width() {
+        let long = "cut -d' ' -f1 /var/log/nginx/access.log | sort | uniq -c | sort -rn | head";
+        let boxed = command_box(long, 40);
+        assert!(boxed.len() > 3, "wrapped onto several rows: {boxed:#?}");
+        assert!(boxed.iter().all(|l| l.chars().count() <= 40), "{boxed:#?}");
+        let text: Vec<String> = boxed[1..boxed.len() - 1]
+            .iter()
+            .map(|l| {
+                l.trim_start_matches("    │ ")
+                    .trim_end_matches('│')
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(text.join(" "), long);
+    }
+}

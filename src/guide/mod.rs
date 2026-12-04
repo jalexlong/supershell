@@ -1,21 +1,32 @@
 //! Guide mode (see `design/guide-mode.md`).
 //!
-//! G1: a guide terminal that shows every command typed in attached terminals.
-//! Work terminals run `hook.bash`, which appends one record per command to the
-//! session's `events` file while a guide is running; the guide follows it.
+//! Work terminals run `hook.bash` (via `supershell attach`), which appends one
+//! record per command to the session's `events` file while a guide runs. The
+//! guide follows that log, checks the active step against it and against the
+//! system, and draws the step card.
 
 pub mod attach;
 pub mod events;
+pub mod screen;
+pub mod session;
+pub mod validate;
 
-use crate::paths::test_mode_root;
+use crate::paths::{build_app_context, test_mode_root};
+use crate::quest::{Course, Mode};
 use anyhow::Context;
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, size,
+};
+use crossterm::{execute, queue};
 use events::{CommandEvent, EventReader};
-use std::collections::HashMap;
+use screen::{CardOptions, card_lines};
+use session::{GuideProgress, GuideSession};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -74,13 +85,79 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `supershell guide`: open the guide screen and show attached commands live.
-pub fn run_guide() -> anyhow::Result<()> {
+/// A course id as a file name: letters, digits, `.`, `-`, `_`; others become `_`.
+fn safe_id(id: &str) -> String {
+    let id: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if id.is_empty() || id.starts_with('.') {
+        format!("course{id}")
+    } else {
+        id
+    }
+}
+
+/// `supershell guide [FILE] [--reset]`: open a guide course (or the last one)
+/// and follow the attached terminals until the student quits.
+pub fn run_guide(file: Option<PathBuf>, reset: bool) -> anyhow::Result<()> {
+    let guide_dir = build_app_context().guide_dir;
+    let last_path = guide_dir.join("last");
+
+    let course_path = match file {
+        Some(f) => f,
+        None => match fs::read_to_string(&last_path) {
+            Ok(p) => PathBuf::from(p.trim()),
+            Err(_) => {
+                println!(">> [GUIDE] Usage: supershell guide <course.yaml>");
+                return Ok(());
+            }
+        },
+    };
+    let course_path = fs::canonicalize(&course_path)
+        .with_context(|| format!("Course file not found: {}", course_path.display()))?;
+    let course = Course::load(&course_path)?;
+    if course.mode != Mode::Guide {
+        anyhow::bail!(
+            "{} is not a guide course (it needs `mode: guide`)",
+            course_path.display()
+        );
+    }
+    let problems = validate::guide_problems(&course);
+    if !problems.is_empty() {
+        println!(">> [GUIDE] {} has problems:", course_path.display());
+        for p in &problems {
+            println!("   - {p}");
+        }
+        anyhow::bail!("fix the course file, then try again");
+    }
+
+    let stem = course_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let id = safe_id(course.id.as_deref().unwrap_or(&stem));
+    let progress_path = guide_dir.join(format!("{id}.json"));
+    if reset && progress_path.exists() {
+        fs::remove_file(&progress_path).context("Failed to reset progress")?;
+        println!(">> [GUIDE] Progress for {id} reset.");
+    }
+    fs::create_dir_all(&guide_dir).context("Failed to create the guide data dir")?;
+    fs::write(&last_path, course_path.to_string_lossy().as_bytes())?;
+
+    let session = GuideSession::new(course, &id, GuideProgress::load(&progress_path));
+    session.progress.save(&progress_path)?;
+
     let dir = session_dir();
     ensure_session_dir(&dir)?;
     let active = dir.join("active");
     let events_path = dir.join("events");
-
     if fs::read_to_string(&active).is_ok_and(|m| marker_is_live(&m)) {
         println!(">> [GUIDE] Another guide is running. This one takes over.");
     }
@@ -89,11 +166,34 @@ pub fn run_guide() -> anyhow::Result<()> {
     let marker = format!("{} {}\n", std::process::id(), started);
     fs::write(&active, &marker).context("Failed to mark the guide active")?;
 
-    let result = guide_loop(&events_path, started);
+    let mut run = Run {
+        session,
+        reader: EventReader::new(&events_path),
+        started,
+        progress_path,
+        home: env::var("HOME").ok(),
+    };
+    let interactive = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    let result = if interactive {
+        run.full_screen()
+    } else {
+        run.plain()
+    };
 
     // Leave the marker alone if another guide has taken over since.
     if fs::read_to_string(&active).is_ok_and(|m| m == marker) {
         let _ = fs::remove_file(&active);
+    }
+    let s = &run.session;
+    if s.is_finished() {
+        println!(">> [GUIDE] {}: complete.", s.course().title);
+    } else {
+        println!(
+            ">> [GUIDE] {}: step {} of {}. Run `supershell guide` to pick up here.",
+            s.course().title,
+            s.current() + 1,
+            s.step_count()
+        );
     }
     result
 }
@@ -115,87 +215,153 @@ fn marker_is_live(marker: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn guide_loop(events_path: &Path, started: u64) -> anyhow::Result<()> {
-    let color = env::var_os("NO_COLOR").is_none();
-    print_header(color);
-
-    // Raw mode lets `q` and Ctrl+C end the loop so the marker is cleaned up.
-    // If the terminal refuses, keep going without it (Ctrl+C still exits).
-    let raw = enable_raw_mode().is_ok();
-    let result = follow_events(events_path, started, raw, color);
-    if raw {
-        let _ = disable_raw_mode();
-    }
-    println!();
-    result
+struct Run {
+    session: GuideSession,
+    reader: EventReader,
+    started: u64,
+    progress_path: PathBuf,
+    home: Option<String>,
 }
 
-fn follow_events(events_path: &Path, started: u64, raw: bool, color: bool) -> anyhow::Result<()> {
-    let mut reader = EventReader::new(events_path);
-    let mut shells = ShellLabels::default();
-    let home = env::var("HOME").ok();
-    let eol = if raw { "\r\n" } else { "\n" };
-    let mut out = std::io::stdout();
-
-    loop {
-        for ev in reader.read_new()? {
+impl Run {
+    /// New commands, then a fresh look at the system. Saves when anything
+    /// changed. Returns the commands handled.
+    fn tick(&mut self) -> anyhow::Result<(Vec<CommandEvent>, bool)> {
+        let mut handled = Vec::new();
+        for ev in self.reader.read_new()? {
             // A shell's first record after the guide starts can be the last
             // command it ran before: skip anything typed before we started.
-            if ev.entered_at < started {
+            if ev.entered_at < self.started {
                 continue;
             }
-            let label = shells.label(ev.shell_pid);
-            write!(
-                out,
-                "{}{eol}",
-                format_event(&ev, &label, home.as_deref(), color)
-            )?;
+            self.session.on_command(&ev);
+            handled.push(ev);
         }
-        out.flush()?;
+        let moved = self.session.refresh();
+        let changed = moved || !handled.is_empty();
+        if changed && let Err(e) = self.session.progress.save(&self.progress_path) {
+            eprintln!(">> [WARN] Could not save guide progress: {e}");
+        }
+        Ok((handled, changed))
+    }
 
-        if raw {
-            if event::poll(TICK)?
-                && let Event::Key(key) = event::read()?
-            {
-                let ctrl_c =
-                    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-                if key.kind == KeyEventKind::Press && (key.code == KeyCode::Char('q') || ctrl_c) {
-                    return Ok(());
+    /// The step card, redrawn on every change; keys move between steps.
+    fn full_screen(&mut self) -> anyhow::Result<()> {
+        let color = env::var_os("NO_COLOR").is_none();
+        let mut out = std::io::stdout();
+        enable_raw_mode().context("Terminal refused raw mode")?;
+        let _ = execute!(out, EnterAlternateScreen, Hide);
+
+        let result = (|| -> anyhow::Result<()> {
+            let mut view = self.session.current();
+            let mut redraw = true;
+            loop {
+                let following = view == self.session.current();
+                let (_, changed) = self.tick()?;
+                self.session.completed.clear(); // the card shows the latest
+                if changed {
+                    redraw = true;
+                    if following {
+                        view = self.session.current();
+                    }
+                }
+                if redraw {
+                    self.draw(&mut out, view, color)?;
+                    redraw = false;
+                }
+                if !event::poll(TICK)? {
+                    continue;
+                }
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        let ctrl_c = key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL);
+                        match key.code {
+                            KeyCode::Char('q') => return Ok(()),
+                            _ if ctrl_c => return Ok(()),
+                            KeyCode::Char('h') => {
+                                self.session.hint_open = !self.session.hint_open;
+                                view = self.session.current();
+                            }
+                            KeyCode::Left => view = view.saturating_sub(1),
+                            KeyCode::Right => view = (view + 1).min(self.session.current()),
+                            _ => continue,
+                        }
+                        redraw = true;
+                    }
+                    Event::Resize(_, _) => redraw = true,
+                    _ => {}
                 }
             }
-        } else {
+        })();
+
+        let _ = execute!(out, Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+        result
+    }
+
+    fn draw(&self, out: &mut std::io::Stdout, view: usize, color: bool) -> anyhow::Result<()> {
+        let (cols, rows) = size().unwrap_or((80, 24));
+        let opts = CardOptions {
+            width: cols as usize,
+            color,
+            home: self.home.as_deref(),
+            keys: true,
+            success: true,
+        };
+        let mut lines = card_lines(&self.session, view, &opts);
+        lines.truncate(rows as usize);
+        queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+        write!(out, "{}", lines.join("\r\n"))?;
+        out.flush()?;
+        Ok(())
+    }
+
+    /// No terminal (a pipe, a log, a test): print each new step's card, each
+    /// command and each coach line as they happen. Ends when the course is done.
+    fn plain(&mut self) -> anyhow::Result<()> {
+        let home = self.home.clone();
+        let opts = CardOptions {
+            width: 80,
+            color: false,
+            home: home.as_deref(),
+            keys: false,
+            success: false,
+        };
+        let mut shown_step = None;
+        loop {
+            let (handled, _) = self.tick()?;
+            for ev in &handled {
+                println!("{}", format_event(ev, "ran", opts.home, false));
+            }
+            if !handled.is_empty()
+                && let Some(coach) = &self.session.coach
+            {
+                println!("  ▸ {coach}");
+            }
+            for msg in self.session.completed.drain(..) {
+                println!();
+                for (i, line) in msg.lines().enumerate() {
+                    println!("  {}{line}", if i == 0 { "✓ " } else { "" });
+                }
+            }
+            if shown_step != Some(self.session.current()) {
+                shown_step = Some(self.session.current());
+                println!();
+                for line in card_lines(&self.session, self.session.current(), &opts) {
+                    println!("{line}");
+                }
+            }
+            std::io::stdout().flush()?;
+            if self.session.is_finished() {
+                return Ok(());
+            }
             std::thread::sleep(TICK);
         }
     }
 }
 
-fn print_header(color: bool) {
-    let (b, d, r) = if color {
-        ("\x1b[1;36m", "\x1b[0;90m", "\x1b[0m")
-    } else {
-        ("", "", "")
-    };
-    println!();
-    println!("{b}  SUPERSHELL GUIDE{r}  {d}· listening{r}");
-    println!("  In another terminal, run:  {b}supershell attach{r}");
-    println!("  {d}Commands typed there appear here. Press q to quit.{r}");
-    println!("{d}  {}{r}", "─".repeat(60));
-}
-
-/// Names attached shells T1, T2, … in the order they first send a command.
-#[derive(Default)]
-struct ShellLabels {
-    seen: HashMap<u32, usize>,
-}
-
-impl ShellLabels {
-    fn label(&mut self, pid: u32) -> String {
-        let next = self.seen.len() + 1;
-        format!("T{}", self.seen.entry(pid).or_insert(next))
-    }
-}
-
-/// One line of the guide screen: `T1  ~/unit3  $ ls | grep x   ✗ 1 (0 1)`.
+/// One command as a line: `last  ~/unit3  $ ls | grep x   ✗ 1 (0 1)`.
 pub fn format_event(ev: &CommandEvent, label: &str, home: Option<&str>, color: bool) -> String {
     let paint = |code: &str, s: &str| {
         if color {
@@ -310,13 +476,5 @@ mod tests {
     fn garbage_marker_is_not_live() {
         assert!(!marker_is_live(""));
         assert!(!marker_is_live("test\n"));
-    }
-
-    #[test]
-    fn labels_shells_in_order_of_appearance() {
-        let mut labels = ShellLabels::default();
-        assert_eq!(labels.label(900), "T1");
-        assert_eq!(labels.label(42), "T2");
-        assert_eq!(labels.label(900), "T1");
     }
 }

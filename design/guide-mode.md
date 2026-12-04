@@ -1,7 +1,8 @@
 # Guide Mode: Design Document
 
-Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log, bare
-guide screen); G2 onward not started.
+Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log); G2
+built 2026-12-04 (guide courses, step card, save, validation; see 6.1); G3 onward
+not started.
 
 Guide mode turns Supershell into a step-by-step lab guide. A student keeps one
 terminal open for the guide; it shows the current step, the command to try, and a
@@ -150,12 +151,12 @@ Guide mode uses subcommands; the game keeps its flags (`--check`, `--status`, �
 
 | Command | What | Status |
 |---|---|---|
-| `supershell guide` | G1: a bare screen listing every command from attached terminals. Later: reopen the last guide course | Built (G1 form) |
-| `supershell guide <file.yaml>` | Open the guide for a course file (path or `apt.lab` URL, 8.2) | G2 |
+| `supershell guide` | Reopen the last guide course (G1's bare command list is gone; the card's `last` line replaces it) | Built (G2) |
+| `supershell guide <file.yaml>` | Open the guide for a course file. An `apt.lab` URL (8.2) comes in G4 | Built (G2), URL in G4 |
 | `supershell attach` | Start a hooked bash in this terminal (reads `/etc/bash.bashrc` or `/etc/bashrc`, then `~/.bashrc`, so it feels normal; prompt starts with `(guide)`) | Built |
 | `supershell hook` | Print `hook.bash`, for `source <(supershell hook)` or the image snippet | Built |
-| `supershell guide --reset <course-id>` | Start a guide course over | G2 |
-| `supershell --validate <file.yaml>` | Already exists; extended to guide fields | G2 |
+| `supershell guide <file.yaml> --reset` | Start a guide course over | Built (G2) |
+| `supershell --validate <file.yaml>` | Already exists; now also lists guide-course problems | Built (G2) |
 
 ---
 
@@ -286,7 +287,7 @@ Implemented in Rust where reading the system is easy; `Probe` covers the rest.
 
 | Condition | Fields | How it's checked |
 |---|---|---|
-| `CommandMatches` (extended) | `pattern`, optional `status` (e.g. `0`), `sudo: optional` (default in guide mode) | Regex on the command text. In guide mode a leading `sudo ` is stripped before matching |
+| `CommandMatches` (extended) | `pattern`, optional `status` | Regex on the command text with a leading `sudo` dropped, whitespace collapsed and trailing slashes on paths dropped (always, in guide mode). `status` defaults to `0` in step conditions (a failed command doesn't count) and to *any* in coach rules (coaching often reacts to failures). Built (G2) |
 | `ServiceActive` | `unit` | `systemctl is-active --quiet <unit>` |
 | `ServiceEnabled` | `unit` | `systemctl is-enabled --quiet <unit>` |
 | `PortListening` | `port`, optional `proto` (tcp/udp) | Read `/proc/net/tcp` and `/proc/net/tcp6` (state `0A`). No root, no `ss` |
@@ -388,10 +389,40 @@ quests:
 | `label` | condition | The checklist text |
 | `poll` | task | State-check interval for this step |
 
-`setup_actions` in guide courses: only `CreateDir` and `CreateFile` under a root
-(for example a starter `~/unit5/site/`), and never over an existing file.
-`ResetWorld` and `RemovePath` are refused by `--validate` and at runtime. Guide mode
-must never delete a student's work.
+`setup_actions` in guide courses: **refused for now** (G2). Later, possibly only
+`CreateDir` and `CreateFile` under a root (for example a starter `~/unit5/site/`),
+and never over an existing file. `ResetWorld` and `RemovePath` stay refused. Guide
+mode must never delete a student's work.
+
+### 6.1 What G2 settled
+
+- **Steps are every task in course order** ("step 4 of 11" counts tasks across all
+  quests and chapters). Progress is `guide/<id>.json` in the data dir: the step,
+  the event conditions already matched, failed tries, finished. `id` defaults to the
+  file name; `guide/last` remembers the course for a bare `supershell guide`.
+- **A step completes when all its conditions hold at once**, checked after every
+  command and every 200 ms. Steps that are already true on the system pass at once
+  (a folder that exists), including right after the guide opens. Event conditions are
+  saved, so a killed guide resumes on the right step.
+- **`instruction`, `success_msg`, `intro` and `outro` are optional** (game YAML is
+  unchanged). A chapter's `outro` is shown with the success message of its last step.
+- **The card:** course title and "part · step k of n" header; the previous step's
+  success message; chapter title and intro on its first step; objective, description,
+  command box (wrapped to the card's width, breaking only at spaces), hint, checklist
+  (✓/✗ per condition, `label` or one made from the condition), coach line; the last
+  command; keys. `←/→` show earlier steps (ticked, with their commands); `h` toggles
+  the hint. Width up to 80 columns.
+- **Without a terminal** (a pipe, a log, the tests) the guide prints each new step's
+  card, every command, every coach line and every success message, and exits when
+  the course is done. Several steps can finish in one check; each success message
+  is still printed.
+- **Validation** (`--validate`, and `supershell guide` refuses to start on any):
+  roots must be `~/…` or absolute without `..`; path conditions must sit under a
+  root; patterns must compile; no `setup_actions`, `rewards` or `HistoryContains`;
+  every task has a condition; a coach `when` is a `CommandMatches`.
+- **Path checks are lexical:** a path under a root passes even if a symlink in it
+  points elsewhere. Fine for reading a student's own files; revisit if a course ever
+  needs more.
 
 ---
 
@@ -408,8 +439,12 @@ the command is not the puzzle. But a box that always shows the answer trains cop
 | `hint` | Hidden; `[h]` reveals it, and so do 3 failed tries (the existing hint rule, M5) |
 | `never` | Objective only. For review steps and the end of a unit |
 
-"First time" is tracked per command word (`ip`, `hostnamectl`) in the guide save, so a
-unit that reuses Unit 3's `ip` shows it only as an objective.
+"First time" is per command word (`ip`, `hostnamectl`; `sudo` skipped), decided by
+course order: a step shows its command if no earlier step's command starts with the
+same word. That needs no save and gives the same answer on every run. Across courses
+(Unit 4 reusing Unit 3's `ip`) is not done yet. Earlier steps, looked at with `←`,
+always show their command unless `never`. "Failed tries" means commands with a
+non-zero exit status during the step.
 
 ---
 
@@ -502,7 +537,7 @@ Additive schema and new CLI, so this is a minor bump: **v0.6.0**.
 |---|---|---|
 | G0 | Toolchain back on the Mac (`rustup`), quality gate green | `cargo fmt --check && cargo check && cargo test` passes |
 | G1 ✓ | `hook.bash`, `supershell attach`, event log, a bare guide screen that lists incoming commands | Typing `ls \| grep x`, `sudo true`, `cd /tmp` in an attached terminal shows all three in the guide. **Done 2026-12-04 on macOS bash 3.2**; still to run on a Pi (bash 5.2) |
-| G2 | Guide engine: `mode`, `roots`, latched `CommandMatches` (+`status`, sudo strip), per-course save, `command`/`reveal`, `coach`, checklist | `mock_guide.yaml` integration tests pass |
+| G2 ✓ | Guide engine: `mode`, `roots`, latched `CommandMatches` (+`status`, sudo strip), per-course save, `command`/`reveal`, `coach`, checklist | `mock_guide.yaml` integration tests pass. **Done 2026-12-04** (macOS bash 3.2 and 5.3) |
 | G3 | State conditions: `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, `Confirm`; polling | Unit tests per condition; a step completes when `python3 -m http.server` starts, while it's still running |
 | G4 | Offline distribution: musl arm64 build, served from `apt.lab`, URL loading | `wget` + `supershell guide http://apt.lab/guide/unit3.yaml` works on one Pi |
 | G5 | **Pilot: Unit 3** guide course in offline-lab-infra, run on one Pi end to end | A pair finishes Unit 3 to ARENA READY using only the guide and the handout's concept pages |
