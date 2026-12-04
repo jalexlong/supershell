@@ -1,0 +1,63 @@
+# Guide-mode test fixture. Covers: a state condition (IsDirectory), a file
+# condition under a root (FileContains), coaching, a CommandMatches step typed
+# with sudo, a CommandMatches step that needs a non-zero exit status, a chapter
+# outro, and reveal rules. Tests set HOME to a temp folder, so ~/work is theirs.
+title: "Mock Guide"
+author: "Supershell Test Suite"
+version: "0.1.0"
+id: mock-guide
+mode: guide
+roots: ["~/work"]
+
+quests:
+  - id: basics
+    title: "Part 1: Basics"
+    chapters:
+      - title: "Files"
+        intro: "Folders and files, for real."
+        outro: "Files chapter complete."
+        tasks:
+          - objective: "Make a work folder"
+            description: "mkdir makes a folder."
+            command: "mkdir ~/work"
+            success_msg: "Folder made."
+            conditions:
+              - type: IsDirectory
+                path: "~/work"
+                label: "~/work is a folder"
+
+          - objective: "Write a note"
+            description: "Put the word hello in ~/work/note.txt."
+            command: "echo hello > ~/work/note.txt"
+            success_msg: "Note written."
+            hint: "echo prints words; > sends them into a file."
+            conditions:
+              - type: FileContains
+                path: "~/work/note.txt"
+                pattern: "hello"
+                label: "note.txt says hello"
+            coach:
+              - when: { type: CommandMatches, pattern: '^touch ' }
+                say: "touch makes an empty file. The note needs the word hello in it."
+
+      - title: "Commands"
+        tasks:
+          - objective: "List the folder as root"
+            description: "sudo runs a command as root."
+            command: "sudo ls ~/work"
+            success_msg: "Listed."
+            conditions:
+              - type: CommandMatches
+                pattern: '^ls( .*)?$'
+                label: "ran ls"
+
+          - objective: "Fail on purpose"
+            description: "false always fails. Its exit status is 1."
+            command: "false"
+            reveal: hint
+            success_msg: "Failed, as asked."
+            conditions:
+              - type: CommandMatches
+                pattern: '^false$'
+                status: 1
+                label: "false exited with 1"

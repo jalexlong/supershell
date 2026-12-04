@@ -2,7 +2,11 @@
 
 ## 📜 Release History
 
-## Unreleased — Guide Mode G1
+## Unreleased — Guide Mode G1 and G2
+
+- **Guide courses** (`mode: guide`, milestone G2). `supershell guide <course.yaml>` shows one step at a time: objective, description, the command to try, a live checklist and coaching. Steps complete when the system is in the right state or the right command ran (with `sudo` ignored and an optional exit status). Progress is saved per course; `supershell guide` reopens the last course and `--reset` starts over. `←/→` show earlier steps; `h` shows the hint.
+- **New YAML fields** (all optional; game courses are unchanged): course `id`, `mode`, `roots`, `reveal`; task `command`, `reveal`, `coach`; condition `label`; `CommandMatches` `status`. `instruction`, `success_msg`, `intro` and `outro` may now be left out.
+- **Guide-course validation** in `--validate` and at guide start: paths must sit under the course's `roots`, patterns must compile, and no `setup_actions`, `rewards` or `HistoryContains`.
 
 - **Guide mode, first slice** (`design/guide-mode.md`, milestone G1). `supershell guide` opens a screen that lists every command typed in attached terminals, with its folder and exit status (and each pipeline stage's status). `supershell attach` starts a normal bash (the user's own RC files) plus the hook. `supershell hook` prints the hook.
 - **`PROMPT_COMMAND` hook** (`src/hook.bash`) sees every command line, including pipelines, `sudo`, builtins and exact repeats, on bash 3.2 and up. It only observes, and does nothing unless a guide is running.

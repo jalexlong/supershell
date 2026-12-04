@@ -4,6 +4,8 @@ use std::path::PathBuf;
 pub struct AppContext {
     pub library_path: PathBuf,
     pub save_path: PathBuf,
+    /// Guide mode: `<course id>.json` progress files and `last`.
+    pub guide_dir: PathBuf,
 }
 
 /// Under `SUPERSHELL_TEST_MODE`, the folder that holds everything a run writes:
@@ -32,5 +34,6 @@ pub fn build_app_context() -> AppContext {
     AppContext {
         library_path: data_dir.join("library"),
         save_path: data_dir.join("save.json"),
+        guide_dir: data_dir.join("guide"),
     }
 }

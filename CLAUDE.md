@@ -23,7 +23,8 @@ cargo run -- --menu                # open module selector
 cargo run -- --reset --status      # wipe save data and show fresh status
 cargo run -- --validate library/intro.yaml   # validate a YAML module file
 cargo run -- --check "ls"          # simulate a command check (dev only)
-cargo run -- guide                 # guide mode: screen listing commands from attached shells
+cargo run -- guide tests/fixtures/mock_guide.yaml   # guide mode: open a guide course
+cargo run -- guide                 # guide mode: reopen the last course (--reset starts over)
 cargo run -- attach                # guide mode: a shell (in another terminal) the guide can see
 cargo run -- hook                  # print the bash hook
 ```
@@ -60,7 +61,10 @@ cargo run → main.rs → shell::launch_infected_session()
 | `src/actions.rs` | `SetupAction` enum: `CreateDir`, `CreateFile`, `RemovePath`, `ResetWorld` |
 | `src/ui.rs` | Terminal rendering (status card, success/fail messages, cutscenes) |
 | `src/construct.rs` | Sandbox path safety — rejects `..` traversal and absolute paths |
-| `src/guide/mod.rs` | Guide mode (`design/guide-mode.md`): session dir, `supershell guide` screen |
+| `src/guide/mod.rs` | Guide mode (`design/guide-mode.md`): session dir, `supershell guide` loop (full screen, or plain output without a terminal) |
+| `src/guide/session.rs` | Guide engine: steps, latched command conditions, coach, reveal, saved progress (no I/O) |
+| `src/guide/screen.rs` | Draws the step card as lines |
+| `src/guide/validate.rs` | Guide-course rules, used by `guide` and `--validate` |
 | `src/guide/attach.rs` | `supershell attach`: bash with the user's RC files plus the hook |
 | `src/guide/events.rs` | Parses and follows the hook's event log |
 | `src/hook.bash` | The `PROMPT_COMMAND` hook: one record per command while a guide runs (bash 3.2+) |
@@ -95,6 +99,8 @@ Course
 
 ### Condition types
 **Relevance (pass 1):** `CommandMatches`, `HistoryContains`
+**Guide mode** (`mode: guide`): `CommandMatches` latches once matched during a step (optional `status`, default 0; `sudo` ignored); every other condition is checked against the system, with paths limited to the course's `roots` instead of `~/Construct`. See `design/guide-mode.md`.
+
 **Logic (pass 2):** `PathExists`, `PathMissing`, `IsDirectory`, `IsFile`, `IsExecutable`, `FileContains`, `FileNotContains`, `FileEmpty`, `WorkingDir`, `EnvVar`, `FlagIsTrue`, `VarEquals`, `VarGreaterThan`, `VarLessThan`
 
 All filesystem conditions in quest YAML are sandboxed to `~/Construct`. Absolute paths and `..` traversal silently return `None` (fail-closed).
@@ -138,6 +144,8 @@ test_env(&mut supershell(), &temp).arg("--check").arg("ls").assert().code(2);
 // Second invocation — verify the state update persisted
 test_env(&mut supershell(), &temp).arg("--status").assert().success();
 ```
+
+Guide mode has its own fixture, `tests/fixtures/mock_guide.yaml`; its end-to-end tests run `supershell guide` in the background (plain output, no terminal) and drive it with real `supershell attach` shells, with `HOME` set to the temp dir.
 
 The mock quest fixture at `tests/fixtures/mock_quest.yaml` (added in M2) covers `CommandMatches`, `WorkingDir`, `PathExists`, `FlagIsTrue`, `SetFlag` reward, and hint text — use it instead of the real `intro.yaml` when testing engine logic.
 

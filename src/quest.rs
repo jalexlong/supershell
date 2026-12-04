@@ -1,5 +1,5 @@
 use crate::actions::SetupAction;
-use crate::construct::{default_construct_root, resolve_construct_path};
+use crate::construct::PathPolicy;
 use crate::state::GameState;
 use anyhow::Context;
 use regex::Regex;
@@ -58,7 +58,53 @@ pub struct Course {
     pub author: String,
     #[serde(default = "default_version")]
     pub version: String,
+    /// Names a guide course's save file (`guide/<id>.json`). Defaults to the
+    /// file name.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Guide mode: the files and folders path conditions may read
+    /// (`~/unit3`, `/etc/hosts`). Game courses use `~/Construct` instead.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// Guide mode: how command boxes are shown unless a task says otherwise.
+    #[serde(default)]
+    pub reveal: Reveal,
     pub quests: Vec<Quest>,
+}
+
+/// `game` (the story, in `~/Construct`) or `guide` (a lab on the real system).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Game,
+    Guide,
+}
+
+/// When a guide step shows its `command` (design/guide-mode.md, section 7).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Reveal {
+    /// Always shown.
+    Always,
+    /// Shown on the first step that uses the command's first word; later steps
+    /// show only the objective, and `h` reveals it.
+    #[default]
+    First,
+    /// Hidden until `h`, or 3 failed commands in the step.
+    Hint,
+    /// Never shown.
+    Never,
+}
+
+/// A guide step's reaction to a command the student typed.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Coach {
+    /// Must be a `CommandMatches` condition.
+    pub when: Condition,
+    pub say: String,
 }
 
 fn default_title() -> String {
@@ -72,14 +118,22 @@ fn default_version() -> String {
 }
 
 impl Course {
+    fn untitled(quests: Vec<Quest>) -> Self {
+        Course {
+            title: default_title(),
+            author: default_author(),
+            version: default_version(),
+            id: None,
+            mode: Mode::Game,
+            roots: Vec::new(),
+            reveal: Reveal::default(),
+            quests,
+        }
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
-            return Ok(Course {
-                title: default_title(),
-                author: default_author(),
-                version: default_version(),
-                quests: vec![],
-            });
+            return Ok(Course::untitled(vec![]));
         }
         let content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {path:?}"))?;
@@ -87,20 +141,10 @@ impl Course {
             return Ok(course);
         }
         if let Ok(quests) = serde_yml::from_str::<Vec<Quest>>(&content) {
-            return Ok(Course {
-                title: default_title(),
-                author: default_author(),
-                version: default_version(),
-                quests,
-            });
+            return Ok(Course::untitled(quests));
         }
         if let Ok(quest) = serde_yml::from_str::<Quest>(&content) {
-            return Ok(Course {
-                title: default_title(),
-                author: default_author(),
-                version: default_version(),
-                quests: vec![quest],
-            });
+            return Ok(Course::untitled(vec![quest]));
         }
         Err(anyhow::anyhow!(
             "Failed to parse {path:?} as Course, Vec<Quest>, or Quest"
@@ -137,7 +181,9 @@ fn default_true() -> bool {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Chapter {
     pub title: String,
+    #[serde(default)]
     pub intro: String,
+    #[serde(default)]
     pub outro: String,
     #[serde(default)]
     pub setup_actions: Vec<SetupAction>,
@@ -147,14 +193,25 @@ pub struct Chapter {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Task {
     pub description: String,
+    #[serde(default)]
     pub instruction: String,
     pub objective: String,
+    #[serde(default)]
     pub success_msg: String,
     #[serde(default)]
     pub hint: String,
     pub conditions: Vec<Condition>,
     #[serde(default)]
     pub rewards: Vec<Reward>,
+    /// Guide mode: the command to try, shown in a box (see `reveal`).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Guide mode: overrides the course's `reveal` for this step.
+    #[serde(default)]
+    pub reveal: Option<Reveal>,
+    /// Guide mode: reactions to commands typed during this step.
+    #[serde(default)]
+    pub coach: Vec<Coach>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -179,32 +236,73 @@ pub enum ValidationResult {
 #[serde(tag = "type")]
 pub enum ConditionType {
     // INPUT CHECKS
-    CommandMatches { pattern: String },
-    HistoryContains { pattern: String },
+    /// `status` (guide mode): the exit status the command must have; default 0.
+    CommandMatches {
+        pattern: String,
+        #[serde(default)]
+        status: Option<i32>,
+    },
+    HistoryContains {
+        pattern: String,
+    },
 
     // EXISTENCE CHECKS
-    PathExists { path: String },
-    PathMissing { path: String },
+    PathExists {
+        path: String,
+    },
+    PathMissing {
+        path: String,
+    },
 
     // TYPE CHECKS
-    IsDirectory { path: String },
-    IsFile { path: String },
-    IsExecutable { path: String },
+    IsDirectory {
+        path: String,
+    },
+    IsFile {
+        path: String,
+    },
+    IsExecutable {
+        path: String,
+    },
 
     // CONTENT CHECKS
-    FileContains { path: String, pattern: String },
-    FileNotContains { path: String, pattern: String },
-    FileEmpty { path: String },
+    FileContains {
+        path: String,
+        pattern: String,
+    },
+    FileNotContains {
+        path: String,
+        pattern: String,
+    },
+    FileEmpty {
+        path: String,
+    },
 
     // ENVIRONMENT CHECKS
-    WorkingDir { path: String },
-    EnvVar { name: String, value: String },
+    WorkingDir {
+        path: String,
+    },
+    EnvVar {
+        name: String,
+        value: String,
+    },
 
     // GAME STATE CHECKS
-    FlagIsTrue { key: String },
-    VarEquals { key: String, value: i32 },
-    VarGreaterThan { key: String, value: i32 },
-    VarLessThan { key: String, value: i32 },
+    FlagIsTrue {
+        key: String,
+    },
+    VarEquals {
+        key: String,
+        value: i32,
+    },
+    VarGreaterThan {
+        key: String,
+        value: i32,
+    },
+    VarLessThan {
+        key: String,
+        value: i32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -212,11 +310,15 @@ pub struct Condition {
     #[serde(flatten)]
     pub condition_type: ConditionType,
     pub failure_message: Option<String>,
+    /// Guide mode: the checklist line for this condition.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 impl Condition {
+    #[cfg(test)]
     fn get_sandbox_path(path: &str) -> Option<PathBuf> {
-        default_construct_root().and_then(|root| resolve_construct_path(&root, path))
+        PathPolicy::Construct.resolve(path)
     }
 
     pub fn check(&self, user_command: &str, state: &GameState) -> ValidationResult {
@@ -229,8 +331,21 @@ impl Condition {
         state: &GameState,
         cwd_override: Option<&Path>,
     ) -> ValidationResult {
+        self.check_in(user_command, state, cwd_override, &PathPolicy::Construct)
+    }
+
+    /// Like `check_with_cwd`, with path conditions resolved by `paths`
+    /// (`~/Construct` for the game, the course's roots for a guide).
+    pub fn check_in(
+        &self,
+        user_command: &str,
+        state: &GameState,
+        cwd_override: Option<&Path>,
+        paths: &PathPolicy,
+    ) -> ValidationResult {
+        let resolve = |path: &str| paths.resolve(path);
         let is_valid = match &self.condition_type {
-            ConditionType::CommandMatches { pattern } => match Regex::new(pattern) {
+            ConditionType::CommandMatches { pattern, .. } => match Regex::new(pattern) {
                 Ok(re) => {
                     if re.is_match(user_command) {
                         true
@@ -263,20 +378,20 @@ impl Condition {
                 }
             }
             // --- SANDBOXED CHECKS ---
-            ConditionType::PathExists { path } => Self::get_sandbox_path(path)
+            ConditionType::PathExists { path } => resolve(path)
                 .map(|sandbox_path| sandbox_path.exists())
                 .unwrap_or(false),
-            ConditionType::PathMissing { path } => Self::get_sandbox_path(path)
+            ConditionType::PathMissing { path } => resolve(path)
                 .map(|sandbox_path| !sandbox_path.exists())
                 .unwrap_or(false),
-            ConditionType::IsDirectory { path } => Self::get_sandbox_path(path)
+            ConditionType::IsDirectory { path } => resolve(path)
                 .map(|sandbox_path| sandbox_path.is_dir())
                 .unwrap_or(false),
-            ConditionType::IsFile { path } => Self::get_sandbox_path(path)
+            ConditionType::IsFile { path } => resolve(path)
                 .map(|sandbox_path| sandbox_path.is_file())
                 .unwrap_or(false),
             ConditionType::IsExecutable { path } => {
-                if let Some(sandbox_path) = Self::get_sandbox_path(path) {
+                if let Some(sandbox_path) = resolve(path) {
                     if let Ok(metadata) = fs::metadata(sandbox_path) {
                         #[cfg(unix)]
                         {
@@ -294,7 +409,7 @@ impl Condition {
                 }
             }
             ConditionType::FileContains { path, pattern } => {
-                if let Some(sandbox_path) = Self::get_sandbox_path(path) {
+                if let Some(sandbox_path) = resolve(path) {
                     if let Ok(content) = fs::read_to_string(sandbox_path) {
                         Regex::new(pattern)
                             .map(|re| re.is_match(&content))
@@ -307,7 +422,7 @@ impl Condition {
                 }
             }
             ConditionType::FileNotContains { path, pattern } => {
-                if let Some(sandbox_path) = Self::get_sandbox_path(path) {
+                if let Some(sandbox_path) = resolve(path) {
                     if let Ok(content) = fs::read_to_string(sandbox_path) {
                         Regex::new(pattern)
                             .map(|re| !re.is_match(&content))
@@ -319,7 +434,7 @@ impl Condition {
                     false
                 }
             }
-            ConditionType::FileEmpty { path } => Self::get_sandbox_path(path)
+            ConditionType::FileEmpty { path } => resolve(path)
                 .and_then(|sandbox_path| fs::metadata(sandbox_path).ok())
                 .map(|metadata| metadata.len() == 0)
                 .unwrap_or(false),
@@ -405,6 +520,7 @@ mod tests {
                 path: "../outside.txt".to_string(),
             },
             failure_message: None,
+            label: None,
         };
 
         assert_eq!(

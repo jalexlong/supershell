@@ -84,8 +84,10 @@ mod tests {
         Condition {
             condition_type: ConditionType::CommandMatches {
                 pattern: pattern.to_string(),
+                status: None,
             },
             failure_message: None,
+            label: None,
         }
     }
 
@@ -95,6 +97,7 @@ mod tests {
                 key: key.to_string(),
             },
             failure_message: Some(failure_message.to_string()),
+            label: None,
         }
     }
 
@@ -107,6 +110,9 @@ mod tests {
             hint: String::new(),
             conditions,
             rewards: Vec::<Reward>::new(),
+            command: None,
+            reveal: None,
+            coach: Vec::new(),
         }
     }
 

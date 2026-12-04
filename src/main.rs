@@ -54,8 +54,14 @@ struct Cli {
 /// Guide mode (see design/guide-mode.md). The game keeps its flags above.
 #[derive(Subcommand)]
 enum Commands {
-    /// Open the guide screen: shows every command typed in attached terminals
-    Guide,
+    /// Open a guide course (or the last one) and follow attached terminals
+    Guide {
+        /// A guide course file (`mode: guide`)
+        file: Option<PathBuf>,
+        /// Start the course over
+        #[arg(long)]
+        reset: bool,
+    },
     /// Start a shell whose commands the guide can see (use a second terminal)
     Attach,
     /// Print the bash hook, for `source <(supershell hook)`
@@ -76,7 +82,7 @@ fn run() -> Result<()> {
 
     // Guide mode needs no course library, save file or Construct.
     match args.command {
-        Some(Commands::Guide) => return guide::run_guide(),
+        Some(Commands::Guide { file, reset }) => return guide::run_guide(file, reset),
         Some(Commands::Attach) => return guide::attach::attach(),
         Some(Commands::Hook) => {
             print!("{}", guide::HOOK);

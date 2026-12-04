@@ -83,6 +83,17 @@ pub fn perform_validation(path_str: &str) {
             println!(">> Title:   {}", course.title);
             println!(">> Author:  {}", course.author);
             println!(">> Version: {}", course.version);
+            if course.mode == crate::quest::Mode::Guide {
+                let problems = crate::guide::validate::guide_problems(&course);
+                if problems.is_empty() {
+                    println!(">> Guide course: no problems found.");
+                } else {
+                    println!(">> [FAIL] Guide course problems:");
+                    for p in problems {
+                        println!("   - {p}");
+                    }
+                }
+            }
         }
         Err(e) => {
             println!(">> [FAIL] YAML Parsing Error:");
@@ -134,7 +145,7 @@ pub fn handle_status_display(game: &GameState, course: &Course) {
 /// tab-completed paths (e.g. `cd Sector_A/`) match patterns written
 /// without the slash (e.g. `^cd\s+Sector_A\s*$`).
 /// A lone `/` token is preserved.
-fn normalize_cmd(cmd: &str) -> String {
+pub(crate) fn normalize_cmd(cmd: &str) -> String {
     cmd.split_whitespace()
         .map(|t| {
             if t.len() > 1 {
