@@ -2,6 +2,12 @@
 
 ## 📜 Release History
 
+## Unreleased — Guide Mode G1
+
+- **Guide mode, first slice** (`design/guide-mode.md`, milestone G1). `supershell guide` opens a screen that lists every command typed in attached terminals, with its folder and exit status (and each pipeline stage's status). `supershell attach` starts a normal bash (the user's own RC files) plus the hook. `supershell hook` prints the hook.
+- **`PROMPT_COMMAND` hook** (`src/hook.bash`) sees every command line, including pipelines, `sudo`, builtins and exact repeats, on bash 3.2 and up. It only observes, and does nothing unless a guide is running.
+- **Test isolation:** in test mode the Construct lives under `$XDG_DATA_HOME/Construct`, so tests never write to `~/Construct` and parallel tests don't share a world (fixes an intermittent `chapter_transition_triggers_setup` failure).
+
 ## v0.5.8 — Tutorial Module and NPC Design
 
 - **Tutorial module** (`library/tutorial.yaml`) — two-chapter narrative cold open. The Operator wakes at the edge of the Construct, meets Bit, and discovers `ls` and `cd` through story. Ends with the first hint of corruption in the RoyalLibrary.

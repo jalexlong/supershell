@@ -579,3 +579,121 @@ fn test_mode_keeps_construct_out_of_home() {
         "test mode must not create ~/Construct"
     );
 }
+
+// ── Guide mode G1 (hook, attach) ─────────────────────────────────────────────
+
+/// Commands recorded by an attached shell: (status, PIPESTATUS, cwd, command).
+fn read_guide_events(temp: &TempDir) -> Vec<(String, String, String, String)> {
+    let raw = fs::read(temp.path().join("run").join("events")).unwrap_or_default();
+    String::from_utf8_lossy(&raw)
+        .split('\u{1e}')
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let f: Vec<&str> = r.splitn(7, '\u{1f}').collect();
+            assert_eq!(f.len(), 7, "malformed record: {r:?}");
+            (f[2].into(), f[3].into(), f[5].into(), f[6].into())
+        })
+        .collect()
+}
+
+/// Every command line typed in an attached shell reaches the event log:
+/// pipelines (with each stage's status), `sudo …`, builtins like `cd`, and an
+/// exact repeat. A bare Enter records nothing.
+#[test]
+fn attached_shell_records_every_command() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let run_dir = temp.path().join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(run_dir.join("active"), "test\n").unwrap(); // a guide is "running"
+
+    // `sudo` is stubbed so the test needs no password.
+    let script =
+        "sudo() { \"$@\"; }\nls / | grep -q zzz-no-such-entry\nsudo true\ncd /\n\ncd /\nexit\n";
+    let mut attach = supershell();
+    test_env(&mut attach, &temp)
+        .env("HOME", temp.path())
+        .env("HISTFILE", temp.path().join("history"))
+        .env_remove("SUPERSHELL_ATTACHED")
+        .arg("attach")
+        .write_stdin(script)
+        .assert()
+        .success();
+
+    let events = read_guide_events(&temp);
+    let commands: Vec<&str> = events.iter().map(|e| e.3.as_str()).collect();
+    assert_eq!(
+        commands,
+        vec![
+            "sudo() { \"$@\"; }",
+            "ls / | grep -q zzz-no-such-entry",
+            "sudo true",
+            "cd /",
+            "cd /",
+        ]
+    );
+    assert_eq!((events[1].0.as_str(), events[1].1.as_str()), ("1", "0 1"));
+    assert_eq!(events[2].0, "0");
+    assert_eq!(events[3].2, "/", "cwd is recorded after the command ran");
+}
+
+/// With no guide running, an attached shell writes nothing.
+#[test]
+fn attached_shell_is_silent_without_a_guide() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+
+    let mut attach = supershell();
+    test_env(&mut attach, &temp)
+        .env("HOME", temp.path())
+        .env("HISTFILE", temp.path().join("history"))
+        .env_remove("SUPERSHELL_ATTACHED")
+        .arg("attach")
+        .write_stdin("true\nls /\nexit\n")
+        .assert()
+        .success();
+
+    assert!(read_guide_events(&temp).is_empty());
+}
+
+#[test]
+fn attach_refuses_to_nest() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let mut attach = supershell();
+    test_env(&mut attach, &temp)
+        .env("SUPERSHELL_ATTACHED", "1")
+        .arg("attach")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("already attached"));
+}
+
+#[test]
+fn hook_subcommand_prints_the_hook() {
+    let mut hook = supershell();
+    hook.arg("hook").assert().success().stdout(
+        predicates::str::contains("__ss_hook()").and(predicates::str::contains("PROMPT_COMMAND=")),
+    );
+}
+
+/// Commands from an earlier session (loaded from HISTFILE) are not reported as
+/// new: bash stamps them with the load time, so only the hook can tell.
+#[test]
+fn attached_shell_skips_history_from_earlier_sessions() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let run_dir = temp.path().join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(run_dir.join("active"), "test\n").unwrap();
+    fs::write(temp.path().join("history"), "ls -la\nexit\n").unwrap();
+
+    let mut attach = supershell();
+    test_env(&mut attach, &temp)
+        .env("HOME", temp.path())
+        .env("HISTFILE", temp.path().join("history"))
+        .env_remove("SUPERSHELL_ATTACHED")
+        .arg("attach")
+        .write_stdin("pwd\nexit\n")
+        .assert()
+        .success();
+
+    let commands: Vec<String> = read_guide_events(&temp).into_iter().map(|e| e.3).collect();
+    assert_eq!(commands, vec!["pwd".to_string()]);
+}
