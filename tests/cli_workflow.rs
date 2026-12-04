@@ -582,6 +582,14 @@ fn test_mode_keeps_construct_out_of_home() {
 
 // ── Guide mode G1 (hook, attach) ─────────────────────────────────────────────
 
+/// Writes the guide's `active` marker as `<pid> <start time>`. The hook only
+/// reports while that pid is alive, so tests pass their own (live) pid.
+fn mark_guide_running(temp: &TempDir, pid: u32) {
+    let run_dir = temp.path().join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(run_dir.join("active"), format!("{pid} 0\n")).unwrap();
+}
+
 /// Commands recorded by an attached shell: (status, PIPESTATUS, cwd, command).
 fn read_guide_events(temp: &TempDir) -> Vec<(String, String, String, String)> {
     let raw = fs::read(temp.path().join("run").join("events")).unwrap_or_default();
@@ -602,9 +610,7 @@ fn read_guide_events(temp: &TempDir) -> Vec<(String, String, String, String)> {
 #[test]
 fn attached_shell_records_every_command() {
     let temp = TempDir::new().expect("failed to create temp dir");
-    let run_dir = temp.path().join("run");
-    fs::create_dir_all(&run_dir).unwrap();
-    fs::write(run_dir.join("active"), "test\n").unwrap(); // a guide is "running"
+    mark_guide_running(&temp, std::process::id());
 
     // `sudo` is stubbed so the test needs no password.
     let script =
@@ -679,9 +685,7 @@ fn hook_subcommand_prints_the_hook() {
 #[test]
 fn attached_shell_skips_history_from_earlier_sessions() {
     let temp = TempDir::new().expect("failed to create temp dir");
-    let run_dir = temp.path().join("run");
-    fs::create_dir_all(&run_dir).unwrap();
-    fs::write(run_dir.join("active"), "test\n").unwrap();
+    mark_guide_running(&temp, std::process::id());
     fs::write(temp.path().join("history"), "ls -la\nexit\n").unwrap();
 
     let mut attach = supershell();
@@ -696,4 +700,27 @@ fn attached_shell_skips_history_from_earlier_sessions() {
 
     let commands: Vec<String> = read_guide_events(&temp).into_iter().map(|e| e.3).collect();
     assert_eq!(commands, vec!["pwd".to_string()]);
+}
+
+/// A guide whose window was closed can't remove its marker. The hook checks
+/// the guide's pid and stays silent when that process is gone.
+#[test]
+fn attached_shell_ignores_a_dead_guides_marker() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    mark_guide_running(&temp, dead_pid);
+
+    let mut attach = supershell();
+    test_env(&mut attach, &temp)
+        .env("HOME", temp.path())
+        .env("HISTFILE", temp.path().join("history"))
+        .env_remove("SUPERSHELL_ATTACHED")
+        .arg("attach")
+        .write_stdin("true\nls /\nexit\n")
+        .assert()
+        .success();
+
+    assert!(read_guide_events(&temp).is_empty());
 }

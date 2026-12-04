@@ -222,11 +222,16 @@ What G1 settled (tested on macOS bash 3.2; the Pi's bash 5.2 is still untested):
   ends (entries loaded from `HISTFILE` carry the load time, so a time check alone
   can't spot them: found in the live test). The guide also drops records typed before
   it started (a shell that ran commands while no guide was open).
+- **The `active` marker names the guide's pid** (`<pid> <start time>`), and the hook
+  reports only while `kill -0 <pid>` succeeds (a builtin: no fork). A guide whose
+  window was closed can't remove its marker, and without this check every attached
+  shell kept logging to a file nobody reads. The guide applies the same check
+  before saying another guide is running.
 - **The attach RC file must not run `set -o history`:** bash turns history on after the
   RC file, and turning it on early recorded the RC file's own last line as a command.
 - **Cost per prompt with no guide running:** one `[[ -e ]]` test (plus one
-  `history 1` on the very first prompt). With a guide running: one `$(history 1)`
-  subshell and one `printf`.
+  `history 1` on the very first prompt). With a guide running: a `read` and a
+  `kill -0` (both builtins), one `$(history 1)` subshell and one `printf`.
 - **The Pis use bash only** (`golden-image/README.md`: "the Pis don't use zsh"), so a
   zsh `precmd` version can wait.
 - **It fixes the `HistoryContains` quirk.** The command is in history by the time the

@@ -81,8 +81,8 @@ pub fn run_guide() -> anyhow::Result<()> {
     let active = dir.join("active");
     let events_path = dir.join("events");
 
-    if active.exists() {
-        println!(">> [GUIDE] Another guide may be running. This one takes over.");
+    if fs::read_to_string(&active).is_ok_and(|m| marker_is_live(&m)) {
+        println!(">> [GUIDE] Another guide is running. This one takes over.");
     }
     fs::File::create(&events_path).context("Failed to start the event log")?;
     let started = now_secs();
@@ -96,6 +96,23 @@ pub fn run_guide() -> anyhow::Result<()> {
         let _ = fs::remove_file(&active);
     }
     result
+}
+
+/// Whether an `active` marker (`<pid> <start time>`) names a running process.
+/// Same test as the hook's `kill -0`: a guide whose window was closed leaves
+/// its marker behind, and that marker means nothing.
+fn marker_is_live(marker: &str) -> bool {
+    let Some(pid) = marker.split_whitespace().next() else {
+        return false;
+    };
+    if pid.parse::<u32>().is_err() {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn guide_loop(events_path: &Path, started: u64) -> anyhow::Result<()> {
@@ -271,6 +288,28 @@ mod tests {
     fn shows_multiline_commands_on_one_line() {
         let line = format_event(&ev("/", "echo \"a\nb\"", 0, vec![0]), "T1", None, false);
         assert!(line.contains("echo \"a ↵ b\""));
+    }
+
+    #[test]
+    fn marker_of_this_process_is_live() {
+        assert!(marker_is_live(&format!(
+            "{} 1733300000\n",
+            std::process::id()
+        )));
+    }
+
+    #[test]
+    fn marker_of_a_finished_process_is_not_live() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!marker_is_live(&format!("{pid} 1733300000\n")));
+    }
+
+    #[test]
+    fn garbage_marker_is_not_live() {
+        assert!(!marker_is_live(""));
+        assert!(!marker_is_live("test\n"));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 # Supershell guide hook. Observes commands; never runs, wraps or blocks them.
 #
 # After every command line, bash runs PROMPT_COMMAND. If a guide is running
-# (the session dir has an `active` file), this appends one record describing
-# the line that just ran to `events`. With no guide running it does nothing.
+# (the session dir's `active` file names a live guide process), this appends
+# one record describing the line that just ran to `events`. Otherwise it does
+# nothing.
 #
 # Record: fields split by US (0x1f), ended by RS (0x1e):
 #   shell pid, history number, exit status, PIPESTATUS, time entered (epoch
@@ -45,6 +46,11 @@ __ss_hook() {
     return 0
   fi
   [[ -e $__ss_dir/active ]] || return 0
+  # The marker holds the guide's pid. A guide whose window was closed can't
+  # remove it, so check the guide is still alive (kill -0 is a builtin: no fork).
+  local __ss_gpid=
+  { read -r __ss_gpid _ < "$__ss_dir/active"; } 2> /dev/null
+  kill -0 "$__ss_gpid" 2> /dev/null || return 0
   __ss_entry || return 0
   [[ $__ss_n != "$__ss_last" ]] || return 0 # bare Enter: nothing new ran
   __ss_last=$__ss_n
