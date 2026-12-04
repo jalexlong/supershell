@@ -23,12 +23,13 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 use events::{CommandEvent, EventReader};
 use screen::{CardOptions, card_lines};
-use session::{GuideProgress, GuideSession};
+use session::{CheckRequest, CheckResult, GuideProgress, GuideSession, run_checks};
 use std::env;
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The bash hook, also printed by `supershell hook`.
 pub const HOOK: &str = include_str!("../hook.bash");
@@ -137,6 +138,9 @@ pub fn run_guide(file: Option<PathBuf>, reset: bool) -> anyhow::Result<()> {
         }
         anyhow::bail!("fix the course file, then try again");
     }
+    for w in validate::guide_warnings(&course) {
+        eprintln!(">> [WARN] {w}");
+    }
 
     let stem = course_path
         .file_stem()
@@ -169,6 +173,7 @@ pub fn run_guide(file: Option<PathBuf>, reset: bool) -> anyhow::Result<()> {
     let mut run = Run {
         session,
         reader: EventReader::new(&events_path),
+        checker: Checker::start(),
         started,
         progress_path,
         home: env::var("HOME").ok(),
@@ -215,17 +220,92 @@ fn marker_is_live(marker: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Runs system checks on its own thread, one request at a time, so a slow
+/// check never stalls the screen and a check is never started twice at once.
+struct Checker {
+    requests: Sender<CheckRequest>,
+    results: Receiver<CheckResult>,
+    in_flight: bool,
+    /// Step and generation of the last request, and when it was sent.
+    last: Option<(usize, u64, Instant)>,
+}
+
+impl Checker {
+    fn start() -> Self {
+        let (requests, inbox) = mpsc::channel::<CheckRequest>();
+        let (outbox, results) = mpsc::channel();
+        // Ends when the guide drops its sender.
+        std::thread::spawn(move || {
+            for req in inbox {
+                if outbox.send(run_checks(&req)).is_err() {
+                    break;
+                }
+            }
+        });
+        Checker {
+            requests,
+            results,
+            in_flight: false,
+            last: None,
+        }
+    }
+
+    /// Answers that came back since the last call.
+    fn take(&mut self) -> Vec<CheckResult> {
+        let mut out = Vec::new();
+        loop {
+            match self.results.try_recv() {
+                Ok(r) => {
+                    self.in_flight = false;
+                    out.push(r);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.in_flight = false;
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Sends the session's request if none is running, and either it is new
+    /// (another step, or a command since) or `interval` has passed.
+    fn maybe_send(&mut self, session: &GuideSession) {
+        if self.in_flight {
+            return;
+        }
+        let Some(req) = session.check_request() else {
+            return;
+        };
+        let due = match self.last {
+            Some((step, generation, at)) => {
+                step != req.step
+                    || generation != req.generation
+                    || at.elapsed() >= session.poll_interval()
+            }
+            None => true,
+        };
+        if due {
+            self.last = Some((req.step, req.generation, Instant::now()));
+            self.in_flight = self.requests.send(req).is_ok();
+        }
+    }
+}
+
 struct Run {
     session: GuideSession,
     reader: EventReader,
+    checker: Checker,
     started: u64,
     progress_path: PathBuf,
     home: Option<String>,
 }
 
 impl Run {
-    /// New commands, then a fresh look at the system. Saves when anything
-    /// changed. Returns the commands handled.
+    /// New commands, then the system checks that came back, then the next
+    /// check if one is due. Saves when anything changed. Returns the commands
+    /// handled.
     fn tick(&mut self) -> anyhow::Result<(Vec<CommandEvent>, bool)> {
         let mut handled = Vec::new();
         for ev in self.reader.read_new()? {
@@ -237,10 +317,14 @@ impl Run {
             self.session.on_command(&ev);
             handled.push(ev);
         }
-        let moved = self.session.refresh();
+        let mut moved = self.session.refresh();
+        for result in self.checker.take() {
+            moved |= self.session.apply_checks(result);
+        }
+        self.checker.maybe_send(&self.session);
         let changed = moved || !handled.is_empty();
-        if changed && let Err(e) = self.session.progress.save(&self.progress_path) {
-            eprintln!(">> [WARN] Could not save guide progress: {e}");
+        if changed {
+            self.save();
         }
         Ok((handled, changed))
     }
@@ -279,6 +363,13 @@ impl Run {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
                             _ if ctrl_c => return Ok(()),
+                            KeyCode::Enter => {
+                                if !self.session.confirm() {
+                                    continue;
+                                }
+                                self.save();
+                                view = self.session.current();
+                            }
                             KeyCode::Char('h') => {
                                 self.session.hint_open = !self.session.hint_open;
                                 view = self.session.current();
@@ -298,6 +389,12 @@ impl Run {
         let _ = execute!(out, Show, LeaveAlternateScreen);
         let _ = disable_raw_mode();
         result
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.session.progress.save(&self.progress_path) {
+            eprintln!(">> [WARN] Could not save guide progress: {e}");
+        }
     }
 
     fn draw(&self, out: &mut std::io::Stdout, view: usize, color: bool) -> anyhow::Result<()> {
@@ -328,8 +425,23 @@ impl Run {
             keys: false,
             success: false,
         };
+        // Each line on stdin is an Enter press, for `Confirm` steps.
+        let (enter_tx, enter) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                if line.is_err() || enter_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut shown_step = None;
         loop {
+            while enter.try_recv().is_ok() {
+                if self.session.confirm() {
+                    println!("  ⏎ confirmed");
+                    self.save();
+                }
+            }
             let (handled, _) = self.tick()?;
             for ev in &handled {
                 println!("{}", format_event(ev, "ran", opts.home, false));

@@ -113,6 +113,7 @@ mod tests {
             command: None,
             reveal: None,
             coach: Vec::new(),
+            poll: None,
         }
     }
 

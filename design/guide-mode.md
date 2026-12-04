@@ -1,8 +1,8 @@
 # Guide Mode: Design Document
 
 Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log); G2
-built 2026-12-04 (guide courses, step card, save, validation; see 6.1); G3 onward
-not started.
+built 2026-12-04 (guide courses, step card, save, validation; see 6.1); G3 built
+2026-12-04 (system checks, polling, `Confirm`; see 6.2); G4 onward not started.
 
 Guide mode turns Supershell into a step-by-step lab guide. A student keeps one
 terminal open for the guide; it shows the current step, the command to try, and a
@@ -288,15 +288,15 @@ Implemented in Rust where reading the system is easy; `Probe` covers the rest.
 | Condition | Fields | How it's checked |
 |---|---|---|
 | `CommandMatches` (extended) | `pattern`, optional `status` | Regex on the command text with a leading `sudo` dropped, whitespace collapsed and trailing slashes on paths dropped (always, in guide mode). `status` defaults to `0` in step conditions (a failed command doesn't count) and to *any* in coach rules (coaching often reacts to failures). Built (G2) |
-| `ServiceActive` | `unit` | `systemctl is-active --quiet <unit>` |
-| `ServiceEnabled` | `unit` | `systemctl is-enabled --quiet <unit>` |
-| `PortListening` | `port`, optional `proto` (tcp/udp) | Read `/proc/net/tcp` and `/proc/net/tcp6` (state `0A`). No root, no `ss` |
-| `HttpGet` | `url`, optional `status`, `body_matches`, `header_matches` | A plain HTTP/1.0 request over `std::net::TcpStream`, 2 s timeout. No new crate |
-| `HostResolves` | `name`, optional `to` (`self` or an address) | `std::net::ToSocketAddrs` |
-| `HostnameMatches` | `pattern` | `/proc/sys/kernel/hostname` |
+| `ServiceActive` | `unit` | `systemctl is-active --quiet <unit>`. Built (G3) |
+| `ServiceEnabled` | `unit` | `systemctl is-enabled --quiet <unit>`. Built (G3) |
+| `PortListening` | `port`, optional `proto` (tcp/udp) | Read `/proc/net/tcp` and `/proc/net/tcp6` (state `0A`). No root, no `ss`. Built (G3) |
+| `HttpGet` | `url`, optional `status`, `body_matches`, `header_matches` | A plain HTTP/1.0 request over `std::net::TcpStream`, 2 s timeout. No new crate. Built (G3) |
+| `HostResolves` | `name`, optional `to` (`self` or an address) | `std::net::ToSocketAddrs`. Built (G3) |
+| `HostnameMatches` | `pattern` | `/proc/sys/kernel/hostname`. Built (G3) |
 | `FileContains` and the other path conditions | as today | Paths resolved against the course's `roots` (5.3), not `~/Construct` |
-| `Probe` | `run`, optional `expect_status` (default 0), `timeout` (default 2 s) | `bash -c "<run>"` as the student, no stdin. The escape hatch |
-| `Confirm` | `prompt` | The student presses Enter in the guide terminal. For "read this output and notice…" steps |
+| `Probe` | `run`, optional `expect_status` (default 0), `timeout` (default 2 s) | `bash -c "<run>"` as the student, no stdin. The escape hatch. Built (G3) |
+| `Confirm` | `prompt` | The student presses Enter in the guide terminal. For "read this output and notice…" steps. Built (G3) |
 
 Every condition carries a `label` (shown as a checklist line) and the existing
 optional `failure_message`.
@@ -393,6 +393,39 @@ quests:
 `CreateDir` and `CreateFile` under a root (for example a starter `~/unit5/site/`),
 and never over an existing file. `ResetWorld` and `RemovePath` stay refused. Guide
 mode must never delete a student's work.
+
+### 6.2 What G3 settled
+
+- **Two speeds of state check.** File and folder conditions (`PathExists`,
+  `FileContains`, …) are still checked on the spot, after every command and every
+  200 ms: they are fast, and a command is judged against the step it ran in. The
+  new system conditions (`ServiceActive`, `ServiceEnabled`, `PortListening`,
+  `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`) run on a background thread,
+  so a 2 s web request never freezes the card.
+- **Polling:** one check request at a time, for the current step only; a new one goes
+  out at once when the step changes or a command arrives, else every `poll` (default
+  1 s). `poll` and `timeout` take seconds (`2`, `0.5`) or text (`"3s"`, `"500ms"`);
+  `poll` must be 0.2–60 s, a probe's `timeout` at most 30 s.
+- **Stale answers don't complete a step.** Answers asked for before the latest
+  command are shown on the checklist but can't finish the step; the next check can.
+  Answers for another step are dropped.
+- **`Confirm` latches** like a command: Enter in the full-screen guide (the key line
+  shows `[Enter] confirm`, the checklist `(press Enter)`); in plain mode each line on
+  stdin is an Enter. It is saved with the step's other latched conditions.
+- **Checks in detail:** `systemctl is-active|is-enabled --quiet -- <unit>`, with unit
+  names that can't be options, and a 5 s limit. `PortListening` reads `/proc/net`
+  (TCP state `0A`, UDP `07`); on a Mac (development) it connects to the loopback
+  addresses instead. `HttpGet` is `http://` only (`https` is refused by validation),
+  reads at most 1 MiB, and `header_matches` is tried on each header line (use `(?i)`
+  for case). `HostResolves` treats an address as "self" if it is loopback or one this
+  machine can bind; `{hostname}` in `name` is replaced (`{hostname}.local`). `Probe`
+  runs `bash -c` from `$HOME` with no input or output, in its own process group,
+  killed whole when time runs out.
+- **Validation** adds: unit names, ports, URLs, HTTP statuses, `to:` values, probe
+  commands and timeouts, `Confirm` prompts, `poll`. Probes containing `sudo`, `rm`
+  or `>` are a warning (in `--validate` and at guide start), not a refusal.
+- **System conditions in game courses** are checked too (synchronously), and
+  `Confirm` never passes there; no game course uses them yet.
 
 ### 6.1 What G2 settled
 
@@ -538,7 +571,7 @@ Additive schema and new CLI, so this is a minor bump: **v0.6.0**.
 | G0 | Toolchain back on the Mac (`rustup`), quality gate green | `cargo fmt --check && cargo check && cargo test` passes |
 | G1 ✓ | `hook.bash`, `supershell attach`, event log, a bare guide screen that lists incoming commands | Typing `ls \| grep x`, `sudo true`, `cd /tmp` in an attached terminal shows all three in the guide. **Done 2026-12-04 on macOS bash 3.2**; still to run on a Pi (bash 5.2) |
 | G2 ✓ | Guide engine: `mode`, `roots`, latched `CommandMatches` (+`status`, sudo strip), per-course save, `command`/`reveal`, `coach`, checklist | `mock_guide.yaml` integration tests pass. **Done 2026-12-04** (macOS bash 3.2 and 5.3) |
-| G3 | State conditions: `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, `Confirm`; polling | Unit tests per condition; a step completes when `python3 -m http.server` starts, while it's still running |
+| G3 ✓ | State conditions: `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, `Confirm`; polling | Unit tests per condition; a step completes when `python3 -m http.server` starts, while it's still running. **Done 2026-12-04** (macOS; `/proc` paths covered by unit tests, still to run on a Pi) |
 | G4 | Offline distribution: musl arm64 build, served from `apt.lab`, URL loading | `wget` + `supershell guide http://apt.lab/guide/unit3.yaml` works on one Pi |
 | G5 | **Pilot: Unit 3** guide course in offline-lab-infra, run on one Pi end to end | A pair finishes Unit 3 to ARENA READY using only the guide and the handout's concept pages |
 | G6 | Classroom run; then Units 4–5 (long-running servers, two work terminals) | Notes from a real class |

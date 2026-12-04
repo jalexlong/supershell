@@ -2,7 +2,9 @@
 
 ## 📜 Release History
 
-## Unreleased — Guide Mode G1 and G2
+## Unreleased — Guide Mode G1, G2 and G3
+
+- **System checks in guide courses** (milestone G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches` and `Probe` (a shell command with a time limit) watch the running system; `Confirm` waits for Enter in the guide. They run on a background thread every `poll` (default 1 s, settable per task), so slow checks never freeze the guide. `--validate` checks their fields and warns about probes that use `sudo`, `rm` or `>`.
 
 - **Guide courses** (`mode: guide`, milestone G2). `supershell guide <course.yaml>` shows one step at a time: objective, description, the command to try, a live checklist and coaching. Steps complete when the system is in the right state or the right command ran (with `sudo` ignored and an optional exit status). Progress is saved per course; `supershell guide` reopens the last course and `--reset` starts over. `←/→` show earlier steps; `h` shows the hint.
 - **New YAML fields** (all optional; game courses are unchanged): course `id`, `mode`, `roots`, `reveal`; task `command`, `reveal`, `coach`; condition `label`; `CommandMatches` `status`. `instruction`, `success_msg`, `intro` and `outro` may now be left out.

@@ -93,6 +93,13 @@ pub fn perform_validation(path_str: &str) {
                         println!("   - {p}");
                     }
                 }
+                let warnings = crate::guide::validate::guide_warnings(&course);
+                if !warnings.is_empty() {
+                    println!(">> [WARN] Worth a second look:");
+                    for w in warnings {
+                        println!("   - {w}");
+                    }
+                }
             }
         }
         Err(e) => {

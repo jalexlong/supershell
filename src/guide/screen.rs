@@ -120,6 +120,14 @@ pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<Stri
             let label = condition_label(condition);
             if s.condition_met(view, i) {
                 lines.push(format!("  {} {label}", paint("32", "✓")));
+            } else if matches!(condition.condition_type, ConditionType::Confirm { .. })
+                && view == s.current()
+            {
+                lines.push(format!(
+                    "  {} {label}  {}",
+                    paint("90", "✗"),
+                    paint("1;33", "(press Enter)")
+                ));
             } else {
                 lines.push(format!("  {} {}", paint("90", "✗"), label));
             }
@@ -142,6 +150,8 @@ pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<Stri
     if opts.keys {
         let keys = if done {
             "  [←] look back   [q] quit (progress is saved)"
+        } else if s.awaiting_confirm() {
+            "  [Enter] confirm   [h] hint   [←/→] earlier steps   [q] quit (progress is saved)"
         } else {
             "  [h] hint   [←/→] earlier steps   [q] quit (progress is saved)"
         };
@@ -202,6 +212,28 @@ pub fn condition_label(condition: &Condition) -> String {
         ConditionType::VarEquals { key, value } => format!("{key} is {value}"),
         ConditionType::VarGreaterThan { key, value } => format!("{key} is over {value}"),
         ConditionType::VarLessThan { key, value } => format!("{key} is under {value}"),
+        ConditionType::ServiceActive { unit } => format!("{unit} is running"),
+        ConditionType::ServiceEnabled { unit } => format!("{unit} starts at boot"),
+        ConditionType::PortListening { port, proto } => {
+            format!("something listens on {proto} port {port}")
+        }
+        ConditionType::HttpGet { url, status, .. } => match status {
+            Some(s) if *s != 200 => format!("{url} answers {s}"),
+            _ => format!("{url} answers"),
+        },
+        ConditionType::HostResolves { name, to } => match to.as_deref() {
+            None => format!("{name} has an address"),
+            Some("self") => format!("{name} points to this machine"),
+            Some(addr) => format!("{name} points to {addr}"),
+        },
+        ConditionType::HostnameMatches { pattern } => format!("the hostname matches {pattern}"),
+        ConditionType::Probe {
+            run, expect_status, ..
+        } => match expect_status.unwrap_or(0) {
+            0 => format!("`{run}` succeeds"),
+            n => format!("`{run}` exits with {n}"),
+        },
+        ConditionType::Confirm { prompt } => prompt.clone(),
     }
 }
 
@@ -320,6 +352,50 @@ quests:
         assert!(card.contains("✓ Twice."));
         assert!(card.contains("Guide complete. Every step is done."));
         assert!(card.contains("[←] look back"));
+    }
+
+    #[test]
+    fn system_checks_get_readable_labels_and_confirm_asks_for_enter() {
+        let yaml = r#"
+title: T
+mode: guide
+quests:
+  - id: q
+    title: Q
+    chapters:
+      - title: C
+        tasks:
+          - objective: o
+            description: d
+            conditions:
+              - type: ServiceActive
+                unit: nginx
+              - type: PortListening
+                port: 53
+                proto: udp
+              - type: HttpGet
+                url: "http://localhost/"
+              - type: HostResolves
+                name: "pi-07.local"
+                to: self
+              - type: Probe
+                run: "grep -q pi /etc/hosts"
+              - type: Confirm
+                prompt: "I see two addresses"
+"#;
+        let s = GuideSession::new(serde_yml::from_str(yaml).unwrap(), "t", None);
+        let card = plain(&s, 0);
+        for expected in [
+            "✗ nginx is running",
+            "✗ something listens on UDP port 53",
+            "✗ http://localhost/ answers",
+            "✗ pi-07.local points to this machine",
+            "✗ `grep -q pi /etc/hosts` succeeds",
+            "✗ I see two addresses  (press Enter)",
+            "[Enter] confirm",
+        ] {
+            assert!(card.contains(expected), "missing {expected:?} in:\n{card}");
+        }
     }
 
     #[test]

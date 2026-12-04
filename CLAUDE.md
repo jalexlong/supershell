@@ -66,6 +66,7 @@ cargo run → main.rs → shell::launch_infected_session()
 | `src/guide/screen.rs` | Draws the step card as lines |
 | `src/guide/validate.rs` | Guide-course rules, used by `guide` and `--validate` |
 | `src/guide/attach.rs` | `supershell attach`: bash with the user's RC files plus the hook |
+| `src/probe.rs` | System checks: services, ports, HTTP, name lookups, hostname, probes (time-limited) |
 | `src/guide/events.rs` | Parses and follows the hook's event log |
 | `src/hook.bash` | The `PROMPT_COMMAND` hook: one record per command while a guide runs (bash 3.2+) |
 | `src/app.rs` | Gameplay handlers: `handle_check_command`, `handle_status_display`, `handle_refresh_sequence` |
@@ -100,6 +101,8 @@ Course
 ### Condition types
 **Relevance (pass 1):** `CommandMatches`, `HistoryContains`
 **Guide mode** (`mode: guide`): `CommandMatches` latches once matched during a step (optional `status`, default 0; `sudo` ignored); every other condition is checked against the system, with paths limited to the course's `roots` instead of `~/Construct`. See `design/guide-mode.md`.
+
+**System checks** (guide mode, G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, all in `src/probe.rs` with hard time limits; the guide runs them on a background thread (`CheckRequest` / `run_checks` / `apply_checks` in `src/guide/session.rs`), every task `poll` (default 1 s). `Confirm` latches on Enter.
 
 **Logic (pass 2):** `PathExists`, `PathMissing`, `IsDirectory`, `IsFile`, `IsExecutable`, `FileContains`, `FileNotContains`, `FileEmpty`, `WorkingDir`, `EnvVar`, `FlagIsTrue`, `VarEquals`, `VarGreaterThan`, `VarLessThan`
 
