@@ -397,7 +397,7 @@ quests:
 | `id` | course | Names the save file (`guide/<id>.json`) |
 | `roots` | course | Readable paths for path conditions |
 | `reveal` | course, task | How the command box behaves (section 7) |
-| `command` | task | The suggested command, shown in the box |
+| `command` | task | The suggested command, shown in the box. Write values the student fills in as placeholders, `<YOUR_IP_ADDRESS>` (capitals, digits and `_` between `<` and `>`), and say in the description where to find each one; the guide draws them in bold yellow, in the box and in the description |
 | `coach` | task | Reactions: `when` is a `CommandMatches` (`say` shows until the next command) or a file or system condition (`say` shows while it holds) |
 | `group` | task | Steps that stay checked while a later step of the group is ahead; one that breaks sends the student back to it |
 | `label` | condition | The checklist text |

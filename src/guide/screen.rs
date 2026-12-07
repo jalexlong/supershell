@@ -4,7 +4,23 @@
 use super::format_event;
 use super::session::GuideSession;
 use crate::quest::{Condition, ConditionType};
+use regex::Regex;
+use std::sync::LazyLock;
 use textwrap::{Options, fill};
+
+/// A placeholder in a course's text: `<YOUR_IP_ADDRESS>`, capitals,
+/// digits and underscores between `<` and `>`.
+static PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<[A-Z][A-Z0-9_]*>").expect("placeholder pattern"));
+
+/// `line` painted `base`, with each placeholder in bold yellow so students
+/// see what to replace. `base` "0" is the terminal's own color.
+fn paint_marked(line: &str, base: &str) -> String {
+    let marked = PLACEHOLDER.replace_all(line, |m: &regex::Captures| {
+        format!("\x1b[1;33m{}\x1b[0;{base}m", &m[0])
+    });
+    format!("\x1b[{base}m{marked}\x1b[0m")
+}
 
 /// Widest the card grows, however wide the terminal.
 const MAX_WIDTH: usize = 80;
@@ -157,18 +173,24 @@ pub fn card_parts(s: &GuideSession, view: usize, opts: &CardOptions) -> Card {
         let task = s.task(view);
         lines.push(paint("1", &format!("  {}", task.objective)));
         if !task.description.trim().is_empty() {
-            lines.extend(wrap(&task.description));
+            lines.extend(
+                wrap(&task.description)
+                    .into_iter()
+                    .map(|l| if opts.color { paint_marked(&l, "0") } else { l }),
+            );
         }
 
         if s.command_visible(view)
             && let Some(command) = &task.command
         {
             lines.push(String::new());
-            lines.extend(
-                command_box(command, width)
-                    .into_iter()
-                    .map(|l| paint("36", &l)),
-            );
+            lines.extend(command_box(command, width).into_iter().map(|l| {
+                if opts.color {
+                    paint_marked(&l, "36")
+                } else {
+                    l
+                }
+            }));
         } else if task.command.is_some() && view == s.current() {
             lines.push(paint("90", "  (press h to see the command)"));
         }
@@ -560,6 +582,16 @@ quests:
         let card = plain(&s, 0);
         assert!(card.contains("↺ Back to this step: \"ran ip -4 addr\" stopped ticking."));
         assert!(!plain(&s, 1).contains("↺"), "only on the current step");
+    }
+
+    #[test]
+    fn placeholders_are_bold_yellow_and_the_rest_keeps_its_color() {
+        assert_eq!(
+            paint_marked("│ host <NEIGHBOR_HOSTNAME> │", "36"),
+            "\x1b[36m│ host \x1b[1;33m<NEIGHBOR_HOSTNAME>\x1b[0;36m │\x1b[0m"
+        );
+        // Shell redirection and lowercase words are not placeholders.
+        assert_eq!(paint_marked("a > b <x>", "0"), "\x1b[0ma > b <x>\x1b[0m");
     }
 
     #[test]
