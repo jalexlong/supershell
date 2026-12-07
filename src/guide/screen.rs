@@ -184,13 +184,20 @@ pub fn card_parts(s: &GuideSession, view: usize, opts: &CardOptions) -> Card {
             && let Some(command) = &task.command
         {
             lines.push(String::new());
-            lines.extend(command_box(command, width).into_iter().map(|l| {
+            let (rows, wrapped) = command_box(command, width);
+            lines.extend(rows.into_iter().map(|l| {
                 if opts.color {
                     paint_marked(&l, "36")
                 } else {
                     l
                 }
             }));
+            if wrapped {
+                for line in wrap("(Indented rows continue the line above: type them as one line.)")
+                {
+                    lines.push(paint("90", &line));
+                }
+            }
         } else if task.command.is_some() && view == s.current() {
             lines.push(paint("90", "  (press h to see the command)"));
         }
@@ -255,10 +262,16 @@ pub fn card_parts(s: &GuideSession, view: usize, opts: &CardOptions) -> Card {
     }
 }
 
+/// How far a wrapped command line's continuation rows are indented, so
+/// they read as part of the line above, not as a command of their own.
+const CONTINUATION: &str = "    ";
+
 /// The command in a box that fits `width` columns: long lines wrap at spaces
-/// (a word longer than the box is split).
-fn command_box(command: &str, width: usize) -> Vec<String> {
+/// (a word longer than the box is split), and the rows after the first are
+/// indented. Also says whether any line wrapped.
+fn command_box(command: &str, width: usize) -> (Vec<String>, bool) {
     let max_text = width.saturating_sub(8).max(10); // "    │ " … " │"
+    let mut wrapped = false;
     let rows: Vec<String> = command
         .trim()
         .lines()
@@ -266,11 +279,14 @@ fn command_box(command: &str, width: usize) -> Vec<String> {
             // Break only at spaces: a break inside a path would read as a space.
             let o = Options::new(max_text)
                 .break_words(true)
-                .word_separator(textwrap::WordSeparator::AsciiSpace);
-            textwrap::wrap(line, o)
+                .word_separator(textwrap::WordSeparator::AsciiSpace)
+                .subsequent_indent(CONTINUATION);
+            let rows: Vec<String> = textwrap::wrap(line, o)
                 .into_iter()
                 .map(|r| r.into_owned())
-                .collect::<Vec<_>>()
+                .collect();
+            wrapped |= rows.len() > 1;
+            rows
         })
         .collect();
     let inner = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) + 2;
@@ -280,7 +296,7 @@ fn command_box(command: &str, width: usize) -> Vec<String> {
         out.push(format!("    │ {row}{}│", " ".repeat(pad)));
     }
     out.push(format!("    └{}┘", "─".repeat(inner)));
-    out
+    (out, wrapped)
 }
 
 /// The checklist text: the condition's `label`, or one made from it.
@@ -598,14 +614,22 @@ quests:
     fn command_box_fits_its_text() {
         assert_eq!(
             command_box("ls", 80),
-            vec!["    ┌────┐", "    │ ls │", "    └────┘"]
+            (
+                vec![
+                    "    ┌────┐".to_string(),
+                    "    │ ls │".to_string(),
+                    "    └────┘".to_string()
+                ],
+                false
+            )
         );
     }
 
     #[test]
     fn command_box_wraps_to_the_card_width() {
         let long = "cut -d' ' -f1 /var/log/nginx/access.log | sort | uniq -c | sort -rn | head";
-        let boxed = command_box(long, 40);
+        let (boxed, wrapped) = command_box(long, 40);
+        assert!(wrapped);
         assert!(boxed.len() > 3, "wrapped onto several rows: {boxed:#?}");
         assert!(boxed.iter().all(|l| l.chars().count() <= 40), "{boxed:#?}");
         let text: Vec<String> = boxed[1..boxed.len() - 1]
@@ -613,10 +637,30 @@ quests:
             .map(|l| {
                 l.trim_start_matches("    │ ")
                     .trim_end_matches('│')
-                    .trim_end()
+                    .trim()
                     .to_string()
             })
             .collect();
         assert_eq!(text.join(" "), long);
+    }
+
+    #[test]
+    fn a_wrapped_line_indents_its_continuation_and_says_so() {
+        let command = "ip neigh\necho \"neighbor: <NEIGHBOR_HOSTNAME> <NEIGHBOR_IP_ADDRESS> <NEIGHBOR_MAC_ADDRESS>\" >> ~/unit3/id-card.txt";
+        let (boxed, wrapped) = command_box(command, 60);
+        assert!(wrapped);
+        let rows: Vec<&str> = boxed[1..boxed.len() - 1]
+            .iter()
+            .map(|l| l.trim_start_matches("    │ "))
+            .collect();
+        assert!(rows[0].starts_with("ip neigh"), "{rows:#?}");
+        assert!(
+            rows[1].starts_with("echo "),
+            "a new line is not indented: {rows:#?}"
+        );
+        assert!(rows[2].starts_with("    <"), "a continuation is: {rows:#?}");
+
+        let (_, short) = command_box("ip neigh\nhost apt.lab", 60);
+        assert!(!short, "nothing wrapped");
     }
 }
