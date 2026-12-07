@@ -22,8 +22,63 @@ pub struct CardOptions<'a> {
     pub success: bool,
 }
 
-/// The card for step `view`; `view >= step_count()` is the "all done" card.
+/// A card in three parts: the header stays at the top of the window and the
+/// footer (last command, keys) at the bottom; the body between them scrolls
+/// when the window is too short for it.
+pub struct Card {
+    pub head: Vec<String>,
+    pub body: Vec<String>,
+    pub foot: Vec<String>,
+}
+
+/// The card for step `view` as one list of lines (plain output, tests).
 pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<String> {
+    let card = card_parts(s, view, opts);
+    [card.head, card.body, card.foot].concat()
+}
+
+/// The lines that fit a window `rows` tall, with the body scrolled down by
+/// `scroll` lines. Returns them and the scroll actually used (clamped, so a
+/// caller can keep it). When the body doesn't fit, one line says how much is
+/// above and below and which keys scroll.
+pub fn fit_card(card: &Card, rows: usize, scroll: usize, color: bool) -> (Vec<String>, usize) {
+    let fixed = card.head.len() + card.foot.len();
+    if card.body.len() + fixed <= rows {
+        return ([&card.head[..], &card.body, &card.foot].concat(), 0);
+    }
+    // Room for at least two body lines and the "more" line; in a smaller
+    // window, show the top of the card and cut the rest.
+    if rows < fixed + 3 {
+        let mut all = [&card.head[..], &card.body, &card.foot].concat();
+        all.truncate(rows);
+        return (all, 0);
+    }
+    let window = rows - fixed - 1;
+    let scroll = scroll.min(card.body.len() - window);
+    let above = scroll;
+    let below = card.body.len() - window - scroll;
+    let mut parts = Vec::new();
+    if above > 0 {
+        parts.push(format!("↑ {above} more above"));
+    }
+    if below > 0 {
+        parts.push(format!("↓ {below} more below"));
+    }
+    let more = format!("  {}   [↑/↓] scroll", parts.join(" · "));
+    let more = if color {
+        format!("\x1b[1;33m{more}\x1b[0m")
+    } else {
+        more
+    };
+    let mut lines = card.head.clone();
+    lines.extend_from_slice(&card.body[scroll..scroll + window]);
+    lines.push(more);
+    lines.extend_from_slice(&card.foot);
+    (lines, scroll)
+}
+
+/// The card for step `view`; `view >= step_count()` is the "all done" card.
+pub fn card_parts(s: &GuideSession, view: usize, opts: &CardOptions) -> Card {
     let width = opts.width.clamp(30, MAX_WIDTH);
     let text_width = width - 4;
     let paint = |code: &str, text: &str| {
@@ -62,6 +117,7 @@ pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<Stri
         paint("90", &place)
     ));
     lines.push(rule.clone());
+    let head = std::mem::take(&mut lines);
 
     if opts.success
         && view == s.current()
@@ -143,6 +199,7 @@ pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<Stri
         }
     }
 
+    let body = std::mem::take(&mut lines);
     lines.push(rule);
     if let Some(ev) = &s.last_command {
         lines.push(format_event(ev, "last", opts.home, opts.color));
@@ -157,7 +214,11 @@ pub fn card_lines(s: &GuideSession, view: usize, opts: &CardOptions) -> Vec<Stri
         };
         lines.push(paint("90", keys));
     }
-    lines
+    Card {
+        head,
+        body,
+        foot: lines,
+    }
 }
 
 /// The command in a box that fits `width` columns: long lines wrap at spaces
@@ -396,6 +457,77 @@ quests:
         ] {
             assert!(card.contains(expected), "missing {expected:?} in:\n{card}");
         }
+    }
+
+    fn numbered(head: usize, body: usize, foot: usize) -> Card {
+        let n = |p: &str, k: usize| (0..k).map(|i| format!("{p}{i}")).collect();
+        Card {
+            head: n("h", head),
+            body: n("b", body),
+            foot: n("f", foot),
+        }
+    }
+
+    #[test]
+    fn a_card_that_fits_is_shown_whole() {
+        let card = numbered(2, 5, 2);
+        let (lines, scroll) = fit_card(&card, 24, 3, false);
+        assert_eq!(lines.len(), 9);
+        assert_eq!(scroll, 0);
+        assert!(!lines.iter().any(|l| l.contains("more")));
+    }
+
+    #[test]
+    fn a_short_window_keeps_header_and_footer_and_scrolls_the_body() {
+        let card = numbered(2, 20, 2);
+        // 10 rows: 2 header, 5 body, 1 "more" line, 2 footer.
+        let (lines, scroll) = fit_card(&card, 10, 0, false);
+        assert_eq!(lines.len(), 10);
+        assert_eq!(&lines[..3], ["h0", "h1", "b0"]);
+        assert_eq!(lines[6], "b4");
+        assert_eq!(lines[7], "  ↓ 15 more below   [↑/↓] scroll");
+        assert_eq!(&lines[8..], ["f0", "f1"]);
+        assert_eq!(scroll, 0);
+
+        let (lines, scroll) = fit_card(&card, 10, 6, false);
+        assert_eq!(scroll, 6);
+        assert_eq!(lines[2], "b6");
+        assert_eq!(lines[7], "  ↑ 6 more above · ↓ 9 more below   [↑/↓] scroll");
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_end_of_the_body() {
+        let card = numbered(2, 20, 2);
+        let (lines, scroll) = fit_card(&card, 10, usize::MAX, false);
+        assert_eq!(scroll, 15);
+        assert_eq!(lines[6], "b19", "the last body line shows: {lines:#?}");
+        assert_eq!(lines[7], "  ↑ 15 more above   [↑/↓] scroll");
+    }
+
+    #[test]
+    fn a_tiny_window_shows_the_top_of_the_card() {
+        let card = numbered(2, 20, 2);
+        let (lines, scroll) = fit_card(&card, 5, 4, false);
+        assert_eq!(lines, ["h0", "h1", "b0", "b1", "b2"]);
+        assert_eq!(scroll, 0);
+    }
+
+    #[test]
+    fn the_checklist_is_in_the_body_and_the_keys_in_the_footer() {
+        let card = card_parts(
+            &session(),
+            0,
+            &CardOptions {
+                width: 80,
+                color: false,
+                home: None,
+                keys: true,
+                success: true,
+            },
+        );
+        assert!(card.head[0].contains("UNIT 3"));
+        assert!(card.body.iter().any(|l| l.contains("✗ ran ip -4 addr")));
+        assert!(card.foot.last().unwrap().contains("[q] quit"));
     }
 
     #[test]

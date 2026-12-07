@@ -103,6 +103,10 @@ The guide terminal, full screen:
   slides in. The work terminal is never cleared or interrupted.
 - `←/→` lets students look back at earlier steps (and re-read a command) without
   losing their place.
+- In a window too short for the card, the title and keys stay put and the middle
+  scrolls: `↑/↓` (or the mouse wheel), PgUp/PgDn, Home/End. A yellow line says how
+  much is above and below. Found on the Pi (G5): a six-line checklist fell off the
+  bottom of a half-height window with no way to reach it.
 
 ### Why a dedicated terminal
 
@@ -485,7 +489,7 @@ mode must never delete a student's work.
   command box (wrapped to the card's width, breaking only at spaces), hint, checklist
   (✓/✗ per condition, `label` or one made from the condition), coach line; the last
   command; keys. `←/→` show earlier steps (ticked, with their commands); `h` toggles
-  the hint. Width up to 80 columns.
+  the hint; `↑/↓`, PgUp/PgDn, Home/End scroll the middle of the card when the window is too short (`fit_card`). Width up to 80 columns.
 - **Without a terminal** (a pipe, a log, the tests) the guide prints each new step's
   card, every command, every coach line and every success message, and exits when
   the course is done. Several steps can finish in one check; each success message
