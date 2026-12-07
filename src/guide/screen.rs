@@ -129,6 +129,15 @@ pub fn card_parts(s: &GuideSession, view: usize, opts: &CardOptions) -> Card {
         lines.push(String::new());
     }
 
+    if view == s.current()
+        && let Some(why) = &s.rewound
+    {
+        for line in wrap(&format!("↺ {why}")) {
+            lines.push(paint("1;33", &line));
+        }
+        lines.push(String::new());
+    }
+
     if done {
         lines.push(paint("1", "  Guide complete. Every step is done."));
     } else {
@@ -189,12 +198,15 @@ pub fn card_parts(s: &GuideSession, view: usize, opts: &CardOptions) -> Card {
             }
         }
 
-        if view == s.current()
-            && let Some(coach) = &s.coach
-        {
-            lines.push(String::new());
-            for line in wrap(&format!("▸ {coach}")) {
-                lines.push(paint("33", &line));
+        if view == s.current() {
+            let said: Vec<String> = s.coach.iter().cloned().chain(s.state_coach()).collect();
+            if !said.is_empty() {
+                lines.push(String::new());
+            }
+            for coach in said {
+                for line in wrap(&format!("▸ {coach}")) {
+                    lines.push(paint("33", &line));
+                }
             }
         }
     }
@@ -528,6 +540,26 @@ quests:
         assert!(card.head[0].contains("UNIT 3"));
         assert!(card.body.iter().any(|l| l.contains("✗ ran ip -4 addr")));
         assert!(card.foot.last().unwrap().contains("[q] quit"));
+    }
+
+    #[test]
+    fn a_coach_line_with_numbered_steps_keeps_each_on_its_own_indented_line() {
+        let mut s = session();
+        s.coach = Some("Fix it in your editor:\n1. Open the card\n2. Delete the line".into());
+        let card = plain(&s, 0);
+        assert!(
+            card.contains("  ▸ Fix it in your editor:\n  1. Open the card\n  2. Delete the line"),
+            "{card}"
+        );
+    }
+
+    #[test]
+    fn going_back_says_why_at_the_top_of_the_step() {
+        let mut s = session();
+        s.rewound = Some("Back to this step: \"ran ip -4 addr\" stopped ticking.".into());
+        let card = plain(&s, 0);
+        assert!(card.contains("↺ Back to this step: \"ran ip -4 addr\" stopped ticking."));
+        assert!(!plain(&s, 1).contains("↺"), "only on the current step");
     }
 
     #[test]

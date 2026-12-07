@@ -103,7 +103,7 @@ Course
 **Relevance (pass 1):** `CommandMatches`, `HistoryContains`
 **Guide mode** (`mode: guide`): `CommandMatches` latches once matched during a step (optional `status`, default 0; `sudo` ignored); every other condition is checked against the system, with paths limited to the course's `roots` instead of `~/Construct`. See `design/guide-mode.md`.
 
-**System checks** (guide mode, G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, all in `src/probe.rs` with hard time limits; the guide runs them on a background thread (`CheckRequest` / `run_checks` / `apply_checks` in `src/guide/session.rs`), every task `poll` (default 1 s). `Confirm` latches on Enter.
+**System checks** (guide mode, G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, all in `src/probe.rs` with hard time limits; the guide runs them on a background thread (`CheckRequest` / `run_checks` / `apply_checks` in `src/guide/session.rs`), every task `poll` (default 1 s). `Confirm` latches on Enter. A task's `group` keeps its earlier steps checked while a later one is ahead and rewinds to one that breaks; a coach `when` may be a file or system condition (shown while it holds).
 
 **Logic (pass 2):** `PathExists`, `PathMissing`, `IsDirectory`, `IsFile`, `IsExecutable`, `FileContains`, `FileNotContains`, `FileEmpty`, `WorkingDir`, `EnvVar`, `FlagIsTrue`, `VarEquals`, `VarGreaterThan`, `VarLessThan`
 

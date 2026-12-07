@@ -12,6 +12,12 @@
 //!   seconds, so they run apart: `check_request` says what to check,
 //!   `run_checks` checks it (on any thread), `apply_checks` takes the
 //!   answers. `check_now` does all three, for tests.
+//!
+//! Steps in a `group` stay checked while a later step of the group is still
+//! ahead. If one stops passing, the guide goes back to it (`rewound` says
+//! why) and remembers how far the student had got (`GuideProgress::reached`).
+//! Up to there, command conditions count as done, so steps tick through again
+//! as soon as their file and system checks pass.
 
 use super::events::CommandEvent;
 use crate::app::normalize_cmd;
@@ -32,6 +38,15 @@ pub const HINT_AFTER_FAILS: usize = 3;
 /// How often a step's system checks run when the step sets no `poll`.
 pub const DEFAULT_POLL: Duration = Duration::from_secs(1);
 
+/// A system check beyond the current step's own conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckKey {
+    /// A condition of an earlier step in the current step's group.
+    Watch { step: usize, index: usize },
+    /// A coach rule of the current step, by its index.
+    Coach(usize),
+}
+
 /// The current step's system conditions, to check against the system.
 #[derive(Debug, Clone)]
 pub struct CheckRequest {
@@ -41,6 +56,8 @@ pub struct CheckRequest {
     pub generation: u64,
     /// Condition index in the step, and the condition.
     pub conditions: Vec<(usize, Condition)>,
+    /// Earlier steps of the group and state coach rules.
+    pub extra: Vec<(CheckKey, Condition)>,
     /// The folder of the last command, for `WorkingDir`.
     pub cwd: Option<PathBuf>,
     pub paths: PathPolicy,
@@ -51,27 +68,24 @@ pub struct CheckResult {
     pub step: usize,
     pub generation: u64,
     pub results: Vec<(usize, bool)>,
+    pub extra: Vec<(CheckKey, bool)>,
 }
 
 /// Checks a request against the system. Blocks for as long as its slowest
 /// condition (each has a time limit).
 pub fn run_checks(req: &CheckRequest) -> CheckResult {
     let no_game_state = GameState::new();
-    let results = req
-        .conditions
-        .iter()
-        .map(|(i, c)| {
-            let ok = matches!(
-                c.check_in("", &no_game_state, req.cwd.as_deref(), &req.paths),
-                ValidationResult::Valid
-            );
-            (*i, ok)
-        })
-        .collect();
+    let check = |c: &Condition| {
+        matches!(
+            c.check_in("", &no_game_state, req.cwd.as_deref(), &req.paths),
+            ValidationResult::Valid
+        )
+    };
     CheckResult {
         step: req.step,
         generation: req.generation,
-        results,
+        results: req.conditions.iter().map(|(i, c)| (*i, check(c))).collect(),
+        extra: req.extra.iter().map(|(k, c)| (*k, check(c))).collect(),
     }
 }
 
@@ -90,6 +104,10 @@ pub struct GuideProgress {
     pub failed_tries: usize,
     #[serde(default)]
     pub finished: bool,
+    /// After going back to fix an earlier step of a group: the step the
+    /// student had got to. Steps before it count their commands as done.
+    #[serde(default)]
+    pub reached: Option<usize>,
 }
 
 impl GuideProgress {
@@ -139,6 +157,9 @@ pub struct GuideSession {
     pub last_command: Option<CommandEvent>,
     /// The student pressed `h`.
     pub hint_open: bool,
+    /// Why the guide went back to this step (a box of it stopped ticking).
+    /// Cleared when the step is done.
+    pub rewound: Option<String>,
 }
 
 impl GuideSession {
@@ -187,6 +208,7 @@ impl GuideSession {
             completed: Vec::new(),
             last_command: None,
             hint_open: false,
+            rewound: None,
         };
         session.refresh();
         session
@@ -306,10 +328,24 @@ impl GuideSession {
             .filter(|(_, c)| is_system_condition(c))
             .map(|(i, c)| (i, c.clone()))
             .collect();
-        (!conditions.is_empty()).then(|| CheckRequest {
+        let mut extra: Vec<(CheckKey, Condition)> = Vec::new();
+        for step in self.watched_steps() {
+            for (index, c) in self.task(step).conditions.iter().enumerate() {
+                if is_system_condition(c) {
+                    extra.push((CheckKey::Watch { step, index }, c.clone()));
+                }
+            }
+        }
+        for (i, rule) in self.task(self.current()).coach.iter().enumerate() {
+            if is_system_condition(&rule.when) {
+                extra.push((CheckKey::Coach(i), rule.when.clone()));
+            }
+        }
+        (!conditions.is_empty() || !extra.is_empty()).then(|| CheckRequest {
             step: self.current(),
             generation: self.generation,
             conditions,
+            extra,
             cwd: self.last_command.as_ref().map(|ev| PathBuf::from(&ev.cwd)),
             paths: self.paths.clone(),
         })
@@ -322,7 +358,8 @@ impl GuideSession {
         if self.is_finished() || result.step != self.current() {
             return false;
         }
-        let changed = self.checked.as_ref().map(|c| &c.results) != Some(&result.results);
+        let changed = self.checked.as_ref().map(|c| (&c.results, &c.extra))
+            != Some((&result.results, &result.extra));
         self.checked = Some(result);
         self.refresh() || changed
     }
@@ -356,7 +393,7 @@ impl GuideSession {
     /// Advances past every step that is now complete, from the latched
     /// conditions and the latest system checks. Returns true if anything moved.
     pub fn refresh(&mut self) -> bool {
-        let mut moved = false;
+        let mut moved = self.rewind_if_broken();
         while !self.is_finished() && self.step_complete() {
             self.advance();
             moved = true;
@@ -387,7 +424,8 @@ impl GuideSession {
         }
         let condition = &self.task(step).conditions[index];
         if is_latched_condition(condition) {
-            return self.progress.latched.contains(&index);
+            return self.progress.latched.contains(&index)
+                || self.progress.reached.is_some_and(|r| step < r);
         }
         if is_system_condition(condition) {
             return self.checked.as_ref().is_some_and(|c| {
@@ -422,14 +460,124 @@ impl GuideSession {
         self.last_success = (!message.is_empty()).then_some(message);
 
         self.progress.step += 1;
+        if self
+            .progress
+            .reached
+            .is_some_and(|r| self.progress.step >= r)
+        {
+            self.progress.reached = None;
+        }
         self.checked = None;
         self.progress.latched.clear();
         self.progress.failed_tries = 0;
         self.coach = None;
         self.hint_open = false;
+        self.rewound = None;
         if self.progress.step >= self.steps.len() {
             self.progress.finished = true;
         }
+    }
+
+    /// Earlier steps that are still checked: those in a group whose last step
+    /// is the current one or still ahead.
+    pub fn watched_steps(&self) -> Vec<usize> {
+        if self.is_finished() {
+            return Vec::new();
+        }
+        let current = self.current();
+        (0..current)
+            .filter(|&s| {
+                self.task(s).group.as_deref().is_some_and(|g| {
+                    (current..self.steps.len())
+                        .any(|later| self.task(later).group.as_deref() == Some(g))
+                })
+            })
+            .collect()
+    }
+
+    /// Whether condition `index` of an earlier, watched `step` passes now:
+    /// file conditions are checked here, system ones come from the latest
+    /// fresh check (`None` while there is none). Command conditions pass.
+    fn watched_condition_ok(&self, step: usize, index: usize) -> Option<bool> {
+        let condition = &self.task(step).conditions[index];
+        if is_latched_condition(condition) {
+            return Some(true);
+        }
+        if is_system_condition(condition) {
+            let checked = self
+                .checked
+                .as_ref()
+                .filter(|c| c.step == self.current() && c.generation == self.generation)?;
+            return checked
+                .extra
+                .iter()
+                .find(|(k, _)| *k == CheckKey::Watch { step, index })
+                .map(|&(_, ok)| ok);
+        }
+        let cwd = self.last_command.as_ref().map(|ev| Path::new(&ev.cwd));
+        Some(matches!(
+            condition.check_in("", &self.no_game_state, cwd, &self.paths),
+            ValidationResult::Valid
+        ))
+    }
+
+    /// Goes back to the earliest watched step with a condition that no longer
+    /// passes. Returns true if it did.
+    fn rewind_if_broken(&mut self) -> bool {
+        let broken = self.watched_steps().into_iter().find_map(|step| {
+            (0..self.task(step).conditions.len())
+                .find(|&i| self.watched_condition_ok(step, i) == Some(false))
+                .map(|i| (step, i))
+        });
+        let Some((step, index)) = broken else {
+            return false;
+        };
+        let label = super::screen::condition_label(&self.task(step).conditions[index]);
+        let from = self.current();
+        self.progress.reached = Some(self.progress.reached.map_or(from, |r| r.max(from)));
+        self.progress.step = step;
+        self.progress.latched.clear();
+        self.progress.failed_tries = 0;
+        self.checked = None;
+        self.coach = None;
+        self.hint_open = false;
+        self.last_success = None;
+        self.rewound = Some(format!(
+            "Back to this step: \"{label}\" stopped ticking. Fix it here, and the steps after it tick again on their own."
+        ));
+        true
+    }
+
+    /// Coach lines for the current step's state: rules whose `when` is a file
+    /// or system condition that holds now.
+    pub fn state_coach(&self) -> Vec<String> {
+        if self.is_finished() {
+            return Vec::new();
+        }
+        let cwd = self.last_command.as_ref().map(|ev| Path::new(&ev.cwd));
+        let fresh = self
+            .checked
+            .as_ref()
+            .filter(|c| c.step == self.current() && c.generation == self.generation);
+        self.task(self.current())
+            .coach
+            .iter()
+            .enumerate()
+            .filter(|(i, rule)| {
+                if is_latched_condition(&rule.when) {
+                    false
+                } else if is_system_condition(&rule.when) {
+                    fresh.is_some_and(|c| c.extra.contains(&(CheckKey::Coach(*i), true)))
+                } else {
+                    matches!(
+                        rule.when
+                            .check_in("", &self.no_game_state, cwd, &self.paths),
+                        ValidationResult::Valid
+                    )
+                }
+            })
+            .map(|(_, rule)| rule.say.clone())
+            .collect()
     }
 
     pub fn reveal(&self, step: usize) -> Reveal {
@@ -806,6 +954,191 @@ quests:
         )
     }
 
+    /// A card built over steps 1, 2 and 4 (group "card"); step 3 is a
+    /// command step in between, step 5 comes after the group.
+    fn card_course(root: &str) -> String {
+        format!(
+            r#"
+title: T
+mode: guide
+roots: ["{root}"]
+quests:
+  - id: q
+    title: Q
+    chapters:
+      - title: C
+        tasks:
+          - objective: "Line a"
+            description: d
+            group: card
+            conditions:
+              - type: FileContains
+                path: "{root}/card.txt"
+                pattern: '(?m)^a: 1$'
+                label: "a: is right"
+            coach:
+              - when: {{ type: FileContains, path: "{root}/card.txt", pattern: '(?m)^a: [^1]' }}
+                say: "Your a: line is wrong. Fix it in nano or vim."
+          - objective: "Line b"
+            description: d
+            group: card
+            conditions:
+              - type: Probe
+                run: "grep -q '^b: 2$' '{root}/card.txt'"
+                label: "b: is right"
+            coach:
+              - when: {{ type: Probe, run: "grep -q '^b: [^2]' '{root}/card.txt'" }}
+                say: "Your b: line is wrong."
+          - objective: "Look at it"
+            description: d
+            conditions:
+              - type: CommandMatches
+                pattern: '^cat '
+          - objective: "Line c"
+            description: d
+            group: card
+            conditions:
+              - type: FileContains
+                path: "{root}/card.txt"
+                pattern: '(?m)^c: 3$'
+          - objective: "After the card"
+            description: d
+            conditions:
+              - type: CommandMatches
+                pattern: '^done$'
+"#
+        )
+    }
+
+    fn card_session(dir: &tempfile::TempDir) -> GuideSession {
+        GuideSession::new(
+            course(&card_course(&dir.path().display().to_string())),
+            "t",
+            None,
+        )
+    }
+
+    fn write_card(dir: &tempfile::TempDir, text: &str) {
+        fs::write(dir.path().join("card.txt"), text).unwrap();
+    }
+
+    /// Steps 1 to 3 done, now on "Line c".
+    fn on_line_c(dir: &tempfile::TempDir) -> GuideSession {
+        let mut s = card_session(dir);
+        write_card(dir, "a: 1\n");
+        s.refresh();
+        write_card(dir, "a: 1\nb: 2\n");
+        s.check_now();
+        s.on_command(&ev("cat card.txt", 0));
+        assert_eq!(s.current(), 3, "on Line c");
+        s
+    }
+
+    #[test]
+    fn a_broken_earlier_step_of_the_group_sends_the_student_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = on_line_c(&dir);
+        // A single > wiped the card.
+        write_card(&dir, "c: 3\n");
+        s.on_command(&ev("echo 'c: 3' > card.txt", 0));
+        assert_eq!(s.current(), 0, "back to the first broken step");
+        assert_eq!(s.progress.reached, Some(3));
+        let why = s.rewound.as_deref().unwrap();
+        assert!(why.contains("\"a: is right\" stopped ticking"), "{why}");
+    }
+
+    #[test]
+    fn after_the_fix_the_steps_tick_through_to_where_the_student_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = on_line_c(&dir);
+        write_card(&dir, "c: 3\n");
+        s.on_command(&ev("echo 'c: 3' > card.txt", 0));
+        assert_eq!(s.current(), 0);
+
+        write_card(&dir, "c: 3\na: 1\n");
+        s.on_command(&ev("echo 'a: 1' >> card.txt", 0));
+        // Line b's probe needs a check: the student stops there.
+        s.check_now();
+        assert_eq!(s.current(), 1, "b: is still missing");
+        assert!(s.rewound.is_none(), "the note goes once its step is done");
+
+        write_card(&dir, "c: 3\na: 1\nb: 2\n");
+        s.on_command(&ev("echo 'b: 2' >> card.txt", 0));
+        s.check_now();
+        // "Look at it" needs no new cat; "Line c" still passes; so the
+        // student lands on the step after the card.
+        assert_eq!(s.current(), 4);
+        assert_eq!(s.progress.reached, None);
+    }
+
+    #[test]
+    fn a_probe_step_that_breaks_is_caught_by_the_background_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = on_line_c(&dir);
+        let req = s.check_request().expect("line b's probe is watched");
+        assert!(
+            req.extra
+                .iter()
+                .any(|(k, _)| *k == CheckKey::Watch { step: 1, index: 0 })
+        );
+        write_card(&dir, "a: 1\nb: 9\n");
+        s.check_now();
+        assert_eq!(s.current(), 1, "back to Line b");
+    }
+
+    #[test]
+    fn steps_are_no_longer_watched_once_the_group_is_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = on_line_c(&dir);
+        write_card(&dir, "a: 1\nb: 2\nc: 3\n");
+        s.refresh();
+        assert_eq!(s.current(), 4, "after the card");
+        assert!(s.watched_steps().is_empty());
+        write_card(&dir, "");
+        s.on_command(&ev("rm card.txt", 0));
+        assert_eq!(s.current(), 4, "the card is done with");
+    }
+
+    #[test]
+    fn going_back_is_saved_with_the_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = on_line_c(&dir);
+        write_card(&dir, "");
+        s.on_command(&ev("echo > card.txt", 0));
+        let saved = s.progress.clone();
+        assert_eq!(saved.reached, Some(3));
+        let again = GuideSession::new(
+            course(&card_course(&dir.path().display().to_string())),
+            "t",
+            Some(saved),
+        );
+        assert_eq!(again.current(), 0);
+        assert_eq!(again.progress.reached, Some(3));
+    }
+
+    #[test]
+    fn state_coach_shows_while_its_condition_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = card_session(&dir);
+        assert!(s.state_coach().is_empty());
+        write_card(&dir, "a: 7\n");
+        s.refresh();
+        assert_eq!(
+            s.state_coach(),
+            ["Your a: line is wrong. Fix it in nano or vim."]
+        );
+        write_card(&dir, "a: 1\n");
+        s.refresh();
+        assert_eq!(s.current(), 1);
+
+        // Line b's coach is a probe: it shows once the check comes back.
+        write_card(&dir, "a: 1\nb: 5\n");
+        s.on_command(&ev("echo 'b: 5' >> card.txt", 0));
+        assert!(s.state_coach().is_empty(), "not checked yet");
+        s.check_now();
+        assert_eq!(s.state_coach(), ["Your b: line is wrong."]);
+    }
+
     #[test]
     fn only_system_conditions_are_sent_to_be_checked() {
         let dir = tempfile::tempdir().unwrap();
@@ -854,6 +1187,7 @@ quests:
             step: 1,
             generation: 0,
             results: vec![(0, true)],
+            extra: Vec::new(),
         };
         assert!(!s.apply_checks(wrong));
         assert!(!s.condition_met(0, 0));

@@ -114,6 +114,7 @@ mod tests {
             reveal: None,
             coach: Vec::new(),
             poll: None,
+            group: None,
         }
     }
 

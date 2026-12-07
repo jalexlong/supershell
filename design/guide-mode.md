@@ -98,7 +98,14 @@ The guide terminal, full screen:
 ```
 
 - The checklist updates live, about once a second, whether or not a command just ran.
-- The `▸` line is **coaching**: a reaction to a command the student actually typed.
+- The `▸` line is **coaching**: a reaction to a command the student actually typed,
+  or to the state of their work (a card line that's there but wrong).
+- **Mistakes are recoverable.** Steps in a `group` (Unit 3's ID card steps) stay
+  checked while a later step of the group is ahead. If one stops passing (a single
+  `>` wiped the card), the guide goes back to it with a `↺` line saying which box
+  stopped ticking, and the step's own instructions lead the fix. Then the steps up to
+  where the student was tick through on their own. Found on the Pi (G5); fixes use
+  the editor students already know, never a new command.
 - When every box is ticked, the step shows its success message and the next step
   slides in. The work terminal is never cleared or interrupted.
 - `←/→` lets students look back at earlier steps (and re-read a command) without
@@ -391,7 +398,8 @@ quests:
 | `roots` | course | Readable paths for path conditions |
 | `reveal` | course, task | How the command box behaves (section 7) |
 | `command` | task | The suggested command, shown in the box |
-| `coach` | task | Reactions to commands: `when` is an event condition, `say` is shown under the checklist until the next command |
+| `coach` | task | Reactions: `when` is a `CommandMatches` (`say` shows until the next command) or a file or system condition (`say` shows while it holds) |
+| `group` | task | Steps that stay checked while a later step of the group is ahead; one that breaks sends the student back to it |
 | `label` | condition | The checklist text |
 | `poll` | task | State-check interval for this step |
 
@@ -497,7 +505,15 @@ mode must never delete a student's work.
 - **Validation** (`--validate`, and `supershell guide` refuses to start on any):
   roots must be `~/…` or absolute without `..`; path conditions must sit under a
   root; patterns must compile; no `setup_actions`, `rewards` or `HistoryContains`;
-  every task has a condition; a coach `when` is a `CommandMatches`.
+  every task has a condition; a coach `when` is a `CommandMatches`, file or system
+  condition; a `group` has a name. Warned: a grouped step only commands complete
+  (nothing to check again).
+- **Groups** (`session.rs`): `watched_steps` are the earlier steps of a group whose
+  last step is current or ahead. Their file conditions are checked inline, their
+  system conditions ride along in the check request (`CheckKey::Watch`, as do state
+  coach rules, `CheckKey::Coach`). A broken one rewinds (`rewound` says why) and
+  sets `GuideProgress::reached`; until the student is back there, earlier steps'
+  command conditions count as done.
 - **Path checks are lexical:** a path under a root passes even if a symlink in it
   points elsewhere. Fine for reading a student's own files; revisit if a course ever
   needs more.

@@ -571,6 +571,7 @@ impl Run {
             }
         });
         let mut shown_step = None;
+        let mut shown_state: Vec<String> = Vec::new();
         loop {
             while enter.try_recv().is_ok() {
                 if self.session.confirm() {
@@ -585,7 +586,16 @@ impl Run {
             if !handled.is_empty()
                 && let Some(coach) = &self.session.coach
             {
-                println!("  ▸ {coach}");
+                print_coach(coach);
+            }
+            // State coach lines, each time they change (a step's card below
+            // shows them too).
+            let state = self.session.state_coach();
+            if state != shown_state {
+                for line in state.iter().filter(|l| !shown_state.contains(l)) {
+                    print_coach(line);
+                }
+                shown_state = state;
             }
             for msg in self.session.completed.drain(..) {
                 println!();
@@ -606,6 +616,13 @@ impl Run {
             }
             std::thread::sleep(TICK);
         }
+    }
+}
+
+/// A coach line in plain output; a line break in it starts an indented line.
+fn print_coach(say: &str) {
+    for (i, line) in say.lines().enumerate() {
+        println!("{}{line}", if i == 0 { "  ▸ " } else { "    " });
     }
 }
 

@@ -103,7 +103,10 @@ pub enum Reveal {
 /// A guide step's reaction to a command the student typed.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Coach {
-    /// Must be a `CommandMatches` condition.
+    /// A `CommandMatches` condition: the line shows after a matching command,
+    /// until the next command. Or a file or system condition: the line shows
+    /// while it holds (for example, "the card has an `ip:` line, but it's
+    /// wrong").
     pub when: Condition,
     pub say: String,
 }
@@ -216,6 +219,12 @@ pub struct Task {
     /// Guide mode: how often this step's system checks run (default 1 s).
     #[serde(default)]
     pub poll: Option<Seconds>,
+    /// Guide mode: steps with the same group keep being checked while a later
+    /// step of the group is still ahead. If one of them stops passing (a
+    /// file was wiped, a line went wrong), the guide goes back to it; once
+    /// it's fixed, the steps after it tick again on their own.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
