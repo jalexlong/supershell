@@ -22,7 +22,7 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use events::{CommandEvent, EventReader};
-use screen::{CardOptions, card_lines};
+use screen::{CardOptions, card_lines, card_parts, fit_card};
 use session::{CheckRequest, CheckResult, GuideProgress, GuideSession, run_checks};
 use std::env;
 use std::fs;
@@ -35,6 +35,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const HOOK: &str = include_str!("../hook.bash");
 
 const TICK: Duration = Duration::from_millis(200);
+
+/// How far PgUp/PgDn scroll: most of a window, keeping a few lines of overlap.
+fn page_rows() -> usize {
+    let rows = size().map(|(_, r)| r as usize).unwrap_or(24);
+    rows.saturating_sub(8).max(1)
+}
 
 /// Where a guide and its work terminals meet: `active` (present while a guide
 /// runs) and `events` (the command log).
@@ -446,6 +452,9 @@ impl Run {
 
         let result = (|| -> anyhow::Result<()> {
             let mut view = self.session.current();
+            // How far the card's body is scrolled down, for a short window.
+            let mut scroll = 0;
+            let mut drawn_view = view;
             let mut redraw = true;
             loop {
                 let following = view == self.session.current();
@@ -458,7 +467,11 @@ impl Run {
                     }
                 }
                 if redraw {
-                    self.draw(&mut out, view, color)?;
+                    if view != drawn_view {
+                        scroll = 0; // another step: start at its top
+                        drawn_view = view;
+                    }
+                    scroll = self.draw(&mut out, view, scroll, color)?;
                     redraw = false;
                 }
                 if !event::poll(TICK)? {
@@ -484,6 +497,13 @@ impl Run {
                             }
                             KeyCode::Left => view = view.saturating_sub(1),
                             KeyCode::Right => view = (view + 1).min(self.session.current()),
+                            // The mouse wheel arrives as Up/Down in most terminals.
+                            KeyCode::Up => scroll = scroll.saturating_sub(1),
+                            KeyCode::Down => scroll += 1,
+                            KeyCode::PageUp => scroll = scroll.saturating_sub(page_rows()),
+                            KeyCode::PageDown => scroll += page_rows(),
+                            KeyCode::Home => scroll = 0,
+                            KeyCode::End => scroll = usize::MAX,
                             _ => continue,
                         }
                         redraw = true;
@@ -505,7 +525,15 @@ impl Run {
         }
     }
 
-    fn draw(&self, out: &mut std::io::Stdout, view: usize, color: bool) -> anyhow::Result<()> {
+    /// Draws step `view`'s card, its body scrolled by `scroll` lines (clamped
+    /// to what the window needs). Returns the scroll used.
+    fn draw(
+        &self,
+        out: &mut std::io::Stdout,
+        view: usize,
+        scroll: usize,
+        color: bool,
+    ) -> anyhow::Result<usize> {
         let (cols, rows) = size().unwrap_or((80, 24));
         let opts = CardOptions {
             width: cols as usize,
@@ -514,12 +542,12 @@ impl Run {
             keys: true,
             success: true,
         };
-        let mut lines = card_lines(&self.session, view, &opts);
-        lines.truncate(rows as usize);
+        let card = card_parts(&self.session, view, &opts);
+        let (lines, scroll) = fit_card(&card, rows as usize, scroll, color);
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
         write!(out, "{}", lines.join("\r\n"))?;
         out.flush()?;
-        Ok(())
+        Ok(scroll)
     }
 
     /// No terminal (a pipe, a log, a test): print each new step's card, each
