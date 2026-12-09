@@ -3,8 +3,13 @@
 **Status: design agreed 2026-12-09 (the four choices below, as recommended).
 Built: the guide log (part 1); the runner and report (`guidelab replay`, in
 school-services-infra `scripts/guidelab-replay.py`) and Unit 1's scenario
-(offline-lab-infra `lessons/unit-1-key/replay.yaml`). First full Unit 1 run:
-34 passed, 1 skipped (`man` crashes under emulation).**
+(offline-lab-infra `lessons/unit-1-key/replay.yaml`), then Units 2 and 3,
+which needed several Pis (`pis:` with `setup:` and `hostname:`) and a move to
+the arena (`move:`). Runs on 2026-12-09: Unit 1 34 passed, 1 skipped (`man`
+crashes under emulation); Unit 2 12 of 12; Unit 3 33 of 33. They found three
+course bugs, fixed in offline-lab-infra (docs/guidelab.md in
+school-services-infra lists them). The runner's scenario format is documented
+there, not here.**
 
 Replays a guide course on a throwaway copy of a lab Pi and writes a report of
 which steps passed. "Does Unit 2 still work after this supershell change?"
