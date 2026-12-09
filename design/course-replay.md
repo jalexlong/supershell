@@ -1,7 +1,10 @@
 # Course replay (draft)
 
 **Status: design agreed 2026-12-09 (the four choices below, as recommended).
-Built: the guide log (part 1). Not built: scenarios, runner, report.**
+Built: the guide log (part 1); the runner and report (`guidelab replay`, in
+school-services-infra `scripts/guidelab-replay.py`) and Unit 1's scenario
+(offline-lab-infra `lessons/unit-1-key/replay.yaml`). First full Unit 1 run:
+34 passed, 1 skipped (`man` crashes under emulation).**
 
 Replays a guide course on a throwaway copy of a lab Pi and writes a report of
 which steps passed. "Does Unit 2 still work after this supershell change?"
