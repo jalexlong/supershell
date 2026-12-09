@@ -157,6 +157,13 @@ Rules:
    `~/.local/share/supershell/guide/<course-id>.json`. Game mode's `save.json` is
    untouched. A reboot (part of Units 3 and 6) loses nothing; the student reopens the
    guide and it picks up at the same step.
+5. **The guide log sits beside it** (decided 2026-12-09, `design/course-replay.md`):
+   `~/.local/share/supershell/guide/<course-id>.log.jsonl`, one JSON object per line
+   for each guide start, step shown, command, coach line, checklist change, step
+   finished, step gone back to, and stop. On by default; `--log FILE` writes elsewhere
+   and `--no-log` writes nothing. Mode 600; over 1 MB when a guide starts, it moves to
+   `.1` and a new one begins; `--reset` keeps it and adds a `reset` record. Never
+   fatal: if it can't be written, the guide warns once and carries on.
 
 ### 3.1 CLI
 
@@ -169,6 +176,7 @@ Guide mode uses subcommands; the game keeps its flags (`--check`, `--status`, â€
 | `supershell attach` | Start a hooked bash in this terminal (reads `/etc/bash.bashrc` or `/etc/bashrc`, then `~/.bashrc`, so it feels normal; prompt starts with `(guide)`) | Built |
 | `supershell hook` | Print `hook.bash`, for `source <(supershell hook)` or the image snippet | Built |
 | `supershell guide <file.yaml> --reset` | Start a guide course over | Built (G2) |
+| `supershell guide <course> --log FILE` / `--no-log` | Write the guide log elsewhere, or not at all (on by default, 3 item 5) | Built |
 | `supershell --validate <file.yaml>` | Already exists; now also lists guide-course problems | Built (G2) |
 
 ---
@@ -612,9 +620,14 @@ the checkers keep working for students who don't use the guide.
   `rm` or redirections (`>`).
 - The event log holds commands typed while a guide runs. It lives in memory
   (`/run/user/â€¦`), is readable only by the student, and is gone at reboot. Nothing is
-  sent anywhere. A later teacher-progress feature (section 11) would collect **progress
-  only** (step reached, time per step, hint count), never command history, unless the
-  teacher decides otherwise and students are told.
+  sent anywhere.
+- **The guide log keeps those commands on disk** (3 item 5): readable only by the
+  student, never sent anywhere by supershell, kept across reboots. This is the
+  teacher's decision (2026-12-09) to keep command history, which the next point
+  allowed for, so **students are to be told** that the guide records the commands
+  they type while it runs. A teacher-progress feature (section 11) that collects the
+  logs would collect command history too; collected logs are handled like collected
+  bases: on school equipment, not published.
 - `CONSTRUCT_UPLINK` keeps its job for game mode. `attach` sets its own variable
   (`SUPERSHELL_ATTACHED=1`) so it doesn't nest.
 

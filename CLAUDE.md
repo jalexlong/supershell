@@ -26,6 +26,7 @@ cargo run -- --check "ls"          # simulate a command check (dev only)
 cargo run -- guide tests/fixtures/mock_guide.yaml   # guide mode: open a guide course
 cargo run -- guide http://host/x.yaml   # guide mode: fetch a course (a copy is kept)
 cargo run -- guide                 # guide mode: reopen the last course (--reset starts over)
+cargo run -- guide x.yaml --log run.jsonl   # guide log elsewhere (default: beside progress; --no-log: none)
 cargo run -- attach                # guide mode: a shell (in another terminal) the guide can see
 cargo run -- hook                  # print the bash hook
 ```
@@ -66,6 +67,7 @@ cargo run → main.rs → shell::launch_infected_session()
 | `src/guide/session.rs` | Guide engine: steps, latched command conditions, coach, reveal, saved progress (no I/O) |
 | `src/guide/screen.rs` | Draws the step card as lines |
 | `src/guide/validate.rs` | Guide-course rules, used by `guide` and `--validate` |
+| `src/guide/log.rs` | The guide log: one JSON line per event, on by default (`design/course-replay.md`) |
 | `src/guide/attach.rs` | `supershell attach`: bash with the user's RC files plus the hook |
 | `src/probe.rs` | System checks: services, ports, HTTP, name lookups, hostname, probes (time-limited) |
 | `src/guide/events.rs` | Parses and follows the hook's event log |

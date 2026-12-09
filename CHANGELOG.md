@@ -4,6 +4,7 @@
 
 ## Unreleased — Guide Mode G1 to G4
 
+- **A guide log, on by default**: every guide run appends one JSON line per thing it sees (start, step shown, command, coach line, checklist change, step finished, step gone back to, stop) to `~/.local/share/supershell/guide/<course>.log.jsonl`, beside the course's progress. Mode 600, rolled over at 1 MB, kept by `--reset`. `--log FILE` writes elsewhere and `--no-log` turns it off. It is what course replays read (`design/course-replay.md`), and it keeps the commands students type while a guide runs, so students should be told.
 - **Placeholders stand out**: `<YOUR_IP_ADDRESS>`-style words in a step's command box and description are drawn in bold yellow, so students see what to replace with their own value (G5 pilot).
 - **Mistakes are recoverable** in guide courses: steps with the same `group` keep being checked while a later one is ahead, and if one breaks (a file wiped, a line gone wrong) the guide goes back to it, says which box stopped ticking, and ticks forward again once it's fixed. Coach rules can react to state too (a file or system condition, shown while it holds), for step-by-step fix instructions (found on a Pi, G5).
 - **The guide scrolls** in a short window: the title and keys stay put, the middle (description, command, checklist) scrolls with `↑/↓` (or the mouse wheel), PgUp/PgDn and Home/End, and a line says how much is above and below. Before, the bottom of the card was cut off, checklist included (found on a Pi, G5).

@@ -7,6 +7,7 @@
 
 pub mod attach;
 pub mod events;
+pub mod log;
 pub mod screen;
 pub mod session;
 pub mod validate;
@@ -22,6 +23,7 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use events::{CommandEvent, EventReader};
+use log::{GuideLog, LogChoice};
 use screen::{CardOptions, card_lines, card_parts, fit_card};
 use session::{CheckRequest, CheckResult, GuideProgress, GuideSession, run_checks};
 use std::env;
@@ -219,10 +221,11 @@ fn read_course(source: &CourseSource, guide_dir: &Path) -> anyhow::Result<(Strin
     }
 }
 
-/// `supershell guide [COURSE] [--reset]`: open a guide course (a file or an
-/// http:// URL; the last one if none) and follow the attached terminals until
-/// the student quits.
-pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> {
+/// `supershell guide [COURSE] [--reset] [--log FILE | --no-log]`: open a guide
+/// course (a file or an http:// URL; the last one if none) and follow the
+/// attached terminals until the student quits. Everything it sees goes to the
+/// guide log (`log.rs`).
+pub fn run_guide(course_arg: Option<String>, reset: bool, log: LogChoice) -> anyhow::Result<()> {
     let guide_dir = build_app_context().guide_dir;
     let last_path = guide_dir.join("last");
 
@@ -257,11 +260,20 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
     let stem = source.stem();
     let id = safe_id(course.id.as_deref().unwrap_or(&stem));
     let progress_path = guide_dir.join(format!("{id}.json"));
-    if reset && progress_path.exists() {
+    let was_reset = reset && progress_path.exists();
+    if was_reset {
         fs::remove_file(&progress_path).context("Failed to reset progress")?;
         println!(">> [GUIDE] Progress for {id} reset.");
     }
     fs::create_dir_all(&guide_dir).context("Failed to create the guide data dir")?;
+    let mut guide_log = match log {
+        LogChoice::Default => GuideLog::open(&log::default_path(&guide_dir, &id)),
+        LogChoice::File(path) => GuideLog::open(&path),
+        LogChoice::Off => GuideLog::off(),
+    };
+    if was_reset {
+        guide_log.reset(&id);
+    }
     // The file's full path, or the URL, for a bare `supershell guide`.
     let remembered = match &source {
         CourseSource::File(_) => name.clone(),
@@ -271,6 +283,7 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
 
     let session = GuideSession::new(course, &id, GuideProgress::load(&progress_path));
     session.progress.save(&progress_path)?;
+    guide_log.start(&session, &remembered);
 
     let dir = session_dir();
     ensure_session_dir(&dir)?;
@@ -291,6 +304,7 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
         started,
         progress_path,
         home: env::var("HOME").ok(),
+        log: guide_log,
     };
     let interactive = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
     let result = if interactive {
@@ -303,6 +317,8 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
     if fs::read_to_string(&active).is_ok_and(|m| m == marker) {
         let _ = fs::remove_file(&active);
     }
+    run.log.observe(&run.session);
+    run.log.stop(&run.session);
     let s = &run.session;
     if s.is_finished() {
         println!(">> [GUIDE] {}: complete.", s.course().title);
@@ -414,6 +430,7 @@ struct Run {
     started: u64,
     progress_path: PathBuf,
     home: Option<String>,
+    log: GuideLog,
 }
 
 impl Run {
@@ -429,12 +446,14 @@ impl Run {
                 continue;
             }
             self.session.on_command(&ev);
+            self.log.command(&ev, &self.session);
             handled.push(ev);
         }
         let mut moved = self.session.refresh();
         for result in self.checker.take() {
             moved |= self.session.apply_checks(result);
         }
+        self.log.observe(&self.session);
         self.checker.maybe_send(&self.session);
         let changed = moved || !handled.is_empty();
         if changed {
@@ -485,9 +504,12 @@ impl Run {
                             KeyCode::Char('q') => return Ok(()),
                             _ if ctrl_c => return Ok(()),
                             KeyCode::Enter => {
+                                let step = self.session.current();
                                 if !self.session.confirm() {
                                     continue;
                                 }
+                                self.log.confirmed(step);
+                                self.log.observe(&self.session);
                                 self.save();
                                 view = self.session.current();
                             }
@@ -574,8 +596,11 @@ impl Run {
         let mut shown_state: Vec<String> = Vec::new();
         loop {
             while enter.try_recv().is_ok() {
+                let step = self.session.current();
                 if self.session.confirm() {
                     println!("  ⏎ confirmed");
+                    self.log.confirmed(step);
+                    self.log.observe(&self.session);
                     self.save();
                 }
             }

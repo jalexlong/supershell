@@ -62,6 +62,12 @@ enum Commands {
         /// Start the course over
         #[arg(long)]
         reset: bool,
+        /// Write the guide log here instead of beside the course's progress
+        #[arg(long, value_name = "FILE", conflicts_with = "no_log")]
+        log: Option<std::path::PathBuf>,
+        /// Don't write the guide log
+        #[arg(long)]
+        no_log: bool,
     },
     /// Start a shell whose commands the guide can see (use a second terminal)
     Attach,
@@ -83,7 +89,19 @@ fn run() -> Result<()> {
 
     // Guide mode needs no course library, save file or Construct.
     match args.command {
-        Some(Commands::Guide { course, reset }) => return guide::run_guide(course, reset),
+        Some(Commands::Guide {
+            course,
+            reset,
+            log,
+            no_log,
+        }) => {
+            let log = match (log, no_log) {
+                (_, true) => guide::log::LogChoice::Off,
+                (Some(path), false) => guide::log::LogChoice::File(path),
+                (None, false) => guide::log::LogChoice::Default,
+            };
+            return guide::run_guide(course, reset, log);
+        }
         Some(Commands::Attach) => return guide::attach::attach(),
         Some(Commands::Hook) => {
             print!("{}", guide::HOOK);
