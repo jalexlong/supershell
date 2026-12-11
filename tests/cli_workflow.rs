@@ -929,6 +929,162 @@ fn guide_resumes_where_it_stopped_and_resets() {
     assert!(reset.output().contains("Progress for mock-guide reset."));
 }
 
+fn guide_dir(temp: &TempDir) -> std::path::PathBuf {
+    temp.path().join("supershell").join("guide")
+}
+
+/// The guide log's records, one JSON object per line.
+fn guide_log(path: &std::path::Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("no guide log at {path:?}: {e}"))
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+        .collect()
+}
+
+fn events_named<'a>(log: &'a [serde_json::Value], ev: &str) -> Vec<&'a serde_json::Value> {
+    log.iter().filter(|r| r["ev"] == ev).collect()
+}
+
+/// Logging is on by default, beside the progress file: the whole mock course
+/// leaves its start, each step, each command, the coach line, each finished
+/// step, the end, and the checklist as it changed.
+#[test]
+fn guide_logs_by_default() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let mut guide = GuideProcess::start(&temp, &[MOCK_GUIDE]);
+    guide.wait_for_output("Make a work folder");
+    run_attached(&temp, "mkdir ~/work\ntouch ~/work/note.txt\n");
+    guide.wait_for_output("▸ touch makes an empty file.");
+    run_attached(
+        &temp,
+        "echo hello > ~/work/note.txt\nsudo ls ~/work\nfalse\n",
+    );
+    assert!(guide.wait_for_exit().success(), "{}", guide.output());
+
+    let path = guide_dir(&temp).join("mock-guide.log.jsonl");
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "readable by the student only");
+    let log = guide_log(&path);
+    assert!(log.iter().all(|r| r["t"].as_f64().is_some_and(|t| t > 0.0)));
+
+    let start = &log[0];
+    assert_eq!(start["ev"], "start");
+    assert_eq!(start["course"], "mock-guide");
+    assert_eq!(start["version"], "0.1.0");
+    assert_eq!(start["steps"], 4);
+    assert_eq!(start["step"], 0);
+
+    let steps: Vec<_> = events_named(&log, "step")
+        .iter()
+        .map(|r| r["objective"].as_str().unwrap().to_string())
+        .collect();
+    // A step is logged when it is the one shown; several can finish in one
+    // check, and those get only a `completed` record.
+    assert_eq!(steps[0], "Make a work folder");
+    assert_eq!(steps[1], "Write a note");
+    let mut unique = steps.clone();
+    unique.dedup();
+    assert_eq!(unique, steps, "no step logged twice in a row: {steps:?}");
+
+    let commands: Vec<_> = events_named(&log, "command")
+        .iter()
+        .map(|r| r["cmd"].as_str().unwrap().to_string())
+        .collect();
+    for cmd in [
+        "mkdir ~/work",
+        "touch ~/work/note.txt",
+        "sudo ls ~/work",
+        "false",
+    ] {
+        assert!(
+            commands.iter().any(|c| c == cmd),
+            "{cmd} not in {commands:?}"
+        );
+    }
+    let failed = events_named(&log, "command")
+        .into_iter()
+        .find(|r| r["cmd"] == "false")
+        .unwrap();
+    assert_eq!(failed["status"], 1);
+
+    let coach = events_named(&log, "coach");
+    assert!(
+        coach.iter().any(|r| r["say"]
+            .as_str()
+            .is_some_and(|say| say.starts_with("touch makes an empty file."))),
+        "coach: {coach:?}"
+    );
+
+    let completed: Vec<_> = events_named(&log, "completed")
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(completed, vec![0, 1, 2, 3]);
+
+    let checklist = events_named(&log, "conditions");
+    assert!(
+        checklist
+            .iter()
+            .any(|r| r["results"][0]["label"] == "~/work is a folder"),
+        "conditions: {checklist:?}"
+    );
+
+    assert_eq!(events_named(&log, "finished").len(), 1);
+    let stop = log.last().unwrap();
+    assert_eq!(stop["ev"], "stop");
+    assert_eq!(stop["finished"], true);
+}
+
+/// `--log FILE` writes there instead, `--no-log` writes nothing, and
+/// `--reset` keeps the log and says so in it.
+#[test]
+fn guide_log_can_move_or_be_turned_off() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let default = guide_dir(&temp).join("mock-guide.log.jsonl");
+
+    let off = GuideProcess::start(&temp, &[MOCK_GUIDE, "--no-log"]);
+    off.wait_for_output("Make a work folder");
+    drop(off);
+    assert!(!default.exists(), "--no-log wrote a log");
+
+    let elsewhere = temp.path().join("replay").join("run1.jsonl");
+    let moved = GuideProcess::start(&temp, &[MOCK_GUIDE, "--log", elsewhere.to_str().unwrap()]);
+    moved.wait_for_output("Make a work folder");
+    assert!(wait_until(|| elsewhere.exists()));
+    drop(moved);
+    assert!(!default.exists(), "--log FILE also wrote the default log");
+    assert_eq!(guide_log(&elsewhere)[0]["ev"], "start");
+
+    let first = GuideProcess::start(&temp, &[MOCK_GUIDE]);
+    first.wait_for_output("Make a work folder");
+    drop(first);
+    let reset = GuideProcess::start(&temp, &[MOCK_GUIDE, "--reset"]);
+    reset.wait_for_output("Progress for mock-guide reset.");
+    drop(reset);
+    let log = guide_log(&default);
+    let kinds: Vec<_> = log.iter().map(|r| r["ev"].as_str().unwrap()).collect();
+    let starts = kinds.iter().filter(|k| **k == "start").count();
+    assert_eq!(starts, 2, "both runs in one log: {kinds:?}");
+    let reset_at = kinds
+        .iter()
+        .position(|k| *k == "reset")
+        .expect("a reset record");
+    assert_eq!(
+        kinds[reset_at + 1],
+        "start",
+        "reset comes just before its run: {kinds:?}"
+    );
+
+    supershell()
+        .env("SUPERSHELL_TEST_MODE", "1")
+        .env("XDG_DATA_HOME", temp.path())
+        .args(["guide", MOCK_GUIDE, "--log", "x", "--no-log"])
+        .assert()
+        .failure();
+}
+
 #[test]
 fn validate_reports_a_good_guide_course() {
     let mut validate = supershell();

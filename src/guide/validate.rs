@@ -56,13 +56,16 @@ pub fn guide_problems(course: &Course) -> Vec<String> {
                         problems.push(format!("{}: {p}", at(t)));
                     }
                 }
+                if task.group.as_deref().is_some_and(|g| g.trim().is_empty()) {
+                    problems.push(format!("{}: group needs a name", at(t)));
+                }
                 for coach in &task.coach {
-                    if !matches!(
+                    if matches!(
                         coach.when.condition_type,
-                        ConditionType::CommandMatches { .. }
+                        ConditionType::HistoryContains { .. } | ConditionType::Confirm { .. }
                     ) {
                         problems.push(format!(
-                            "{}: a coach `when` must be a CommandMatches condition",
+                            "{}: a coach `when` must be a CommandMatches, file or system condition",
                             at(t)
                         ));
                     } else if let Some(p) = condition_problem(&coach.when, &paths) {
@@ -180,7 +183,22 @@ pub fn guide_warnings(course: &Course) -> Vec<String> {
     for quest in &course.quests {
         for chapter in &quest.chapters {
             for (t, task) in chapter.tasks.iter().enumerate() {
-                for condition in &task.conditions {
+                if task.group.is_some()
+                    && task
+                        .conditions
+                        .iter()
+                        .all(crate::guide::session::is_latched_condition)
+                {
+                    warnings.push(format!(
+                        "{} > {} > task {}: it's in a group, but only commands complete \
+                         it, so nothing about it can be checked again later",
+                        quest.title,
+                        chapter.title,
+                        t + 1
+                    ));
+                }
+                let whens = task.coach.iter().map(|c| &c.when);
+                for condition in task.conditions.iter().chain(whens) {
                     if let ConditionType::Probe { run, .. } = &condition.condition_type
                         && risky.is_match(run)
                     {
@@ -369,6 +387,8 @@ quests:
                 key: k
                 value: true
             coach:
+              - when: { type: Confirm, prompt: p }
+                say: s
               - when: { type: PathExists, path: "/tmp" }
                 say: s
           - objective: empty
@@ -385,7 +405,8 @@ quests:
             "HistoryContains isn't used",
             "bad pattern \"(\"",
             "no rewards",
-            "coach `when` must be a CommandMatches",
+            "coach `when` must be a CommandMatches, file or system condition",
+            "coach: path \"/tmp\"",
             "task 2: needs at least one condition",
         ] {
             assert!(all.contains(expected), "missing {expected:?} in:\n{all}");

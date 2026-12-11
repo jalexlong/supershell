@@ -7,6 +7,7 @@
 
 pub mod attach;
 pub mod events;
+pub mod log;
 pub mod screen;
 pub mod session;
 pub mod validate;
@@ -22,7 +23,8 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use events::{CommandEvent, EventReader};
-use screen::{CardOptions, card_lines};
+use log::{GuideLog, LogChoice};
+use screen::{CardOptions, card_lines, card_parts, fit_card};
 use session::{CheckRequest, CheckResult, GuideProgress, GuideSession, run_checks};
 use std::env;
 use std::fs;
@@ -35,6 +37,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const HOOK: &str = include_str!("../hook.bash");
 
 const TICK: Duration = Duration::from_millis(200);
+
+/// How far PgUp/PgDn scroll: most of a window, keeping a few lines of overlap.
+fn page_rows() -> usize {
+    let rows = size().map(|(_, r)| r as usize).unwrap_or(24);
+    rows.saturating_sub(8).max(1)
+}
 
 /// Where a guide and its work terminals meet: `active` (present while a guide
 /// runs) and `events` (the command log).
@@ -213,10 +221,11 @@ fn read_course(source: &CourseSource, guide_dir: &Path) -> anyhow::Result<(Strin
     }
 }
 
-/// `supershell guide [COURSE] [--reset]`: open a guide course (a file or an
-/// http:// URL; the last one if none) and follow the attached terminals until
-/// the student quits.
-pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> {
+/// `supershell guide [COURSE] [--reset] [--log FILE | --no-log]`: open a guide
+/// course (a file or an http:// URL; the last one if none) and follow the
+/// attached terminals until the student quits. Everything it sees goes to the
+/// guide log (`log.rs`).
+pub fn run_guide(course_arg: Option<String>, reset: bool, log: LogChoice) -> anyhow::Result<()> {
     let guide_dir = build_app_context().guide_dir;
     let last_path = guide_dir.join("last");
 
@@ -251,11 +260,20 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
     let stem = source.stem();
     let id = safe_id(course.id.as_deref().unwrap_or(&stem));
     let progress_path = guide_dir.join(format!("{id}.json"));
-    if reset && progress_path.exists() {
+    let was_reset = reset && progress_path.exists();
+    if was_reset {
         fs::remove_file(&progress_path).context("Failed to reset progress")?;
         println!(">> [GUIDE] Progress for {id} reset.");
     }
     fs::create_dir_all(&guide_dir).context("Failed to create the guide data dir")?;
+    let mut guide_log = match log {
+        LogChoice::Default => GuideLog::open(&log::default_path(&guide_dir, &id)),
+        LogChoice::File(path) => GuideLog::open(&path),
+        LogChoice::Off => GuideLog::off(),
+    };
+    if was_reset {
+        guide_log.reset(&id);
+    }
     // The file's full path, or the URL, for a bare `supershell guide`.
     let remembered = match &source {
         CourseSource::File(_) => name.clone(),
@@ -265,6 +283,7 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
 
     let session = GuideSession::new(course, &id, GuideProgress::load(&progress_path));
     session.progress.save(&progress_path)?;
+    guide_log.start(&session, &remembered);
 
     let dir = session_dir();
     ensure_session_dir(&dir)?;
@@ -285,6 +304,7 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
         started,
         progress_path,
         home: env::var("HOME").ok(),
+        log: guide_log,
     };
     let interactive = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
     let result = if interactive {
@@ -297,6 +317,8 @@ pub fn run_guide(course_arg: Option<String>, reset: bool) -> anyhow::Result<()> 
     if fs::read_to_string(&active).is_ok_and(|m| m == marker) {
         let _ = fs::remove_file(&active);
     }
+    run.log.observe(&run.session);
+    run.log.stop(&run.session);
     let s = &run.session;
     if s.is_finished() {
         println!(">> [GUIDE] {}: complete.", s.course().title);
@@ -408,6 +430,7 @@ struct Run {
     started: u64,
     progress_path: PathBuf,
     home: Option<String>,
+    log: GuideLog,
 }
 
 impl Run {
@@ -423,12 +446,14 @@ impl Run {
                 continue;
             }
             self.session.on_command(&ev);
+            self.log.command(&ev, &self.session);
             handled.push(ev);
         }
         let mut moved = self.session.refresh();
         for result in self.checker.take() {
             moved |= self.session.apply_checks(result);
         }
+        self.log.observe(&self.session);
         self.checker.maybe_send(&self.session);
         let changed = moved || !handled.is_empty();
         if changed {
@@ -446,6 +471,9 @@ impl Run {
 
         let result = (|| -> anyhow::Result<()> {
             let mut view = self.session.current();
+            // How far the card's body is scrolled down, for a short window.
+            let mut scroll = 0;
+            let mut drawn_view = view;
             let mut redraw = true;
             loop {
                 let following = view == self.session.current();
@@ -458,7 +486,11 @@ impl Run {
                     }
                 }
                 if redraw {
-                    self.draw(&mut out, view, color)?;
+                    if view != drawn_view {
+                        scroll = 0; // another step: start at its top
+                        drawn_view = view;
+                    }
+                    scroll = self.draw(&mut out, view, scroll, color)?;
                     redraw = false;
                 }
                 if !event::poll(TICK)? {
@@ -472,9 +504,12 @@ impl Run {
                             KeyCode::Char('q') => return Ok(()),
                             _ if ctrl_c => return Ok(()),
                             KeyCode::Enter => {
+                                let step = self.session.current();
                                 if !self.session.confirm() {
                                     continue;
                                 }
+                                self.log.confirmed(step);
+                                self.log.observe(&self.session);
                                 self.save();
                                 view = self.session.current();
                             }
@@ -484,6 +519,13 @@ impl Run {
                             }
                             KeyCode::Left => view = view.saturating_sub(1),
                             KeyCode::Right => view = (view + 1).min(self.session.current()),
+                            // The mouse wheel arrives as Up/Down in most terminals.
+                            KeyCode::Up => scroll = scroll.saturating_sub(1),
+                            KeyCode::Down => scroll += 1,
+                            KeyCode::PageUp => scroll = scroll.saturating_sub(page_rows()),
+                            KeyCode::PageDown => scroll += page_rows(),
+                            KeyCode::Home => scroll = 0,
+                            KeyCode::End => scroll = usize::MAX,
                             _ => continue,
                         }
                         redraw = true;
@@ -505,7 +547,15 @@ impl Run {
         }
     }
 
-    fn draw(&self, out: &mut std::io::Stdout, view: usize, color: bool) -> anyhow::Result<()> {
+    /// Draws step `view`'s card, its body scrolled by `scroll` lines (clamped
+    /// to what the window needs). Returns the scroll used.
+    fn draw(
+        &self,
+        out: &mut std::io::Stdout,
+        view: usize,
+        scroll: usize,
+        color: bool,
+    ) -> anyhow::Result<usize> {
         let (cols, rows) = size().unwrap_or((80, 24));
         let opts = CardOptions {
             width: cols as usize,
@@ -514,12 +564,12 @@ impl Run {
             keys: true,
             success: true,
         };
-        let mut lines = card_lines(&self.session, view, &opts);
-        lines.truncate(rows as usize);
+        let card = card_parts(&self.session, view, &opts);
+        let (lines, scroll) = fit_card(&card, rows as usize, scroll, color);
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
         write!(out, "{}", lines.join("\r\n"))?;
         out.flush()?;
-        Ok(())
+        Ok(scroll)
     }
 
     /// No terminal (a pipe, a log, a test): print each new step's card, each
@@ -543,10 +593,14 @@ impl Run {
             }
         });
         let mut shown_step = None;
+        let mut shown_state: Vec<String> = Vec::new();
         loop {
             while enter.try_recv().is_ok() {
+                let step = self.session.current();
                 if self.session.confirm() {
                     println!("  ⏎ confirmed");
+                    self.log.confirmed(step);
+                    self.log.observe(&self.session);
                     self.save();
                 }
             }
@@ -557,7 +611,16 @@ impl Run {
             if !handled.is_empty()
                 && let Some(coach) = &self.session.coach
             {
-                println!("  ▸ {coach}");
+                print_coach(coach);
+            }
+            // State coach lines, each time they change (a step's card below
+            // shows them too).
+            let state = self.session.state_coach();
+            if state != shown_state {
+                for line in state.iter().filter(|l| !shown_state.contains(l)) {
+                    print_coach(line);
+                }
+                shown_state = state;
             }
             for msg in self.session.completed.drain(..) {
                 println!();
@@ -578,6 +641,13 @@ impl Run {
             }
             std::thread::sleep(TICK);
         }
+    }
+}
+
+/// A coach line in plain output; a line break in it starts an indented line.
+fn print_coach(say: &str) {
+    for (i, line) in say.lines().enumerate() {
+        println!("{}{line}", if i == 0 { "  ▸ " } else { "    " });
     }
 }
 

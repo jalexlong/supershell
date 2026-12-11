@@ -26,6 +26,7 @@ cargo run -- --check "ls"          # simulate a command check (dev only)
 cargo run -- guide tests/fixtures/mock_guide.yaml   # guide mode: open a guide course
 cargo run -- guide http://host/x.yaml   # guide mode: fetch a course (a copy is kept)
 cargo run -- guide                 # guide mode: reopen the last course (--reset starts over)
+cargo run -- guide x.yaml --log run.jsonl   # guide log elsewhere (default: beside progress; --no-log: none)
 cargo run -- attach                # guide mode: a shell (in another terminal) the guide can see
 cargo run -- hook                  # print the bash hook
 ```
@@ -66,6 +67,7 @@ cargo run → main.rs → shell::launch_infected_session()
 | `src/guide/session.rs` | Guide engine: steps, latched command conditions, coach, reveal, saved progress (no I/O) |
 | `src/guide/screen.rs` | Draws the step card as lines |
 | `src/guide/validate.rs` | Guide-course rules, used by `guide` and `--validate` |
+| `src/guide/log.rs` | The guide log: one JSON line per event, on by default (`design/course-replay.md`) |
 | `src/guide/attach.rs` | `supershell attach`: bash with the user's RC files plus the hook |
 | `src/probe.rs` | System checks: services, ports, HTTP, name lookups, hostname, probes (time-limited) |
 | `src/guide/events.rs` | Parses and follows the hook's event log |
@@ -103,7 +105,7 @@ Course
 **Relevance (pass 1):** `CommandMatches`, `HistoryContains`
 **Guide mode** (`mode: guide`): `CommandMatches` latches once matched during a step (optional `status`, default 0; `sudo` ignored); every other condition is checked against the system, with paths limited to the course's `roots` instead of `~/Construct`. See `design/guide-mode.md`.
 
-**System checks** (guide mode, G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, all in `src/probe.rs` with hard time limits; the guide runs them on a background thread (`CheckRequest` / `run_checks` / `apply_checks` in `src/guide/session.rs`), every task `poll` (default 1 s). `Confirm` latches on Enter.
+**System checks** (guide mode, G3): `ServiceActive`, `ServiceEnabled`, `PortListening`, `HttpGet`, `HostResolves`, `HostnameMatches`, `Probe`, all in `src/probe.rs` with hard time limits; the guide runs them on a background thread (`CheckRequest` / `run_checks` / `apply_checks` in `src/guide/session.rs`), every task `poll` (default 1 s). `Confirm` latches on Enter. A task's `group` keeps its earlier steps checked while a later one is ahead and rewinds to one that breaks; a coach `when` may be a file or system condition (shown while it holds).
 
 **Logic (pass 2):** `PathExists`, `PathMissing`, `IsDirectory`, `IsFile`, `IsExecutable`, `FileContains`, `FileNotContains`, `FileEmpty`, `WorkingDir`, `EnvVar`, `FlagIsTrue`, `VarEquals`, `VarGreaterThan`, `VarLessThan`
 
