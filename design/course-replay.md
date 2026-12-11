@@ -8,8 +8,10 @@ which needed several Pis (`pis:` with `setup:` and `hostname:`) and a move to
 the arena (`move:`). Runs on 2026-12-09: Unit 1 34 passed, 1 skipped (`man`
 crashes under emulation); Unit 2 12 of 12; Unit 3 33 of 33. They found three
 course bugs, fixed in offline-lab-infra (docs/guidelab.md in
-school-services-infra lists them). The runner's scenario format is documented
-there, not here.**
+school-services-infra lists them). Units 4 to 11 followed on 2026-12-10, with
+terminal tabs (`tab: N`) and `native:` tools added to the runner: every step of
+every unit passes. The runner's scenario format is documented there, not
+here.**
 
 Replays a guide course on a throwaway copy of a lab Pi and writes a report of
 which steps passed. "Does Unit 2 still work after this supershell change?"

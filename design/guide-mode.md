@@ -3,8 +3,9 @@
 Draft, 2026-12-03. Status: G1 built 2026-12-04 (hook, `attach`, event log); G2
 built 2026-12-04 (guide courses, step card, save, validation; see 6.1); G3 built
 2026-12-04 (system checks, polling, `Confirm`; see 6.2); G4 built 2026-12-04
-(URL loading, arm64 binary from CI; see 6.3), still to run on a Pi; G5 in progress
-(Unit 3 course written and dry-run on the Mac; see 6.4).
+(URL loading, arm64 binary from CI; see 6.3); G5 in progress (see 6.4): guide
+courses for lab Units 1 to 11 are written (offline-lab-infra) and pass replays
+(`course-replay.md`); Unit 1 has run on a real Pi.
 
 Guide mode turns Supershell into a step-by-step lab guide. A student keeps one
 terminal open for the guide; it shows the current step, the command to try, and a

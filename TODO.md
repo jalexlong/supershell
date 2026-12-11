@@ -6,7 +6,23 @@ release with a full story and quest editor.
 
 ---
 
-## Content — Act 1: Stonehaven (next)
+## Guide mode (next)
+
+The lab courses (Units 1-11) live in offline-lab-infra, not here; all replay clean
+on guidelab (`design/course-replay.md`). The lab Pis run a binary built from
+`feat/guide-rewind` at `567ccfc`, which predates the guide log.
+
+- [ ] Merge PR #13 (scroll) and PR #14 (recoverable mistakes, placeholders, wrapped rows, guide log) into main
+- [ ] Cut 0.6.0 once guide mode is polished; the lab binary then comes from the release's `supershell-linux-arm64`
+- [ ] Run the hook on the Pi's bash 5.2 in class (G1 was tested on macOS bash 3.2; guidelab runs it under emulation)
+- [ ] `HttpGet` that runs once (or once per command) instead of every poll, so a course can check a student's own server without flooding the access log they read
+- [ ] Read every exit status of a `;` command line, not only the last (Unit 10 splits `health.sh; echo $?` in two to work around it)
+- [ ] The full-screen card once showed ✗ for minutes after its check had passed (Unit 10 replay, run 1): find why
+- [ ] Single-player mode: drop the themed prompt and colors, keep the typewriter effect
+
+---
+
+## Content — Act 1: Stonehaven
 
 Teaches: `cat`, `pwd`, `less`, `head`, `tail`
 
